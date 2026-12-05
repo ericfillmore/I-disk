@@ -374,13 +374,14 @@ struct ShelfItemView: View {
                     .shadow(color: .black.opacity(hover.isHovered ? 0.34 : 0.22), radius: hover.isHovered ? 8 : 4, y: hover.isHovered ? 6 : 3)
                     .offset(y: hover.isHovered ? -5 : 0)
 
-                // 黄铜/奶油小铭牌（显示名字与格式）
+                // 黄铜/奶油小铭牌（名字仅做位置漂移，避免字号跨度导致变形突兀）
                 VStack(spacing: 2) {
                     Text(part.volumeName)
-                        .font(.system(size: 12.5, weight: .bold))
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.textPrimary)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position)
                         .lineLimit(1)
-                        .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace)
 
                     Text("\(part.fsDisplay) · \(part.sizeHuman)")
                         .font(.system(size: 10.5, weight: .medium))
@@ -547,9 +548,10 @@ struct DriveDetailView: View {
                         VStack(alignment: .leading, spacing: 7) {
                             HStack(spacing: 10) {
                                 Text(part.volumeName)
-                                    .font(.system(size: 22, weight: .bold))
+                                    .font(.system(size: 19, weight: .bold))
                                     .foregroundStyle(Theme.textPrimary)
-                                    .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position)
                                 WarmBadge(text: statusBadge.0, color: statusBadge.1)
                             }
 
@@ -930,7 +932,7 @@ struct ContentView: View {
                     HStack(spacing: 12) {
                         if selectedPart != nil {
                             Button {
-                                withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
+                                withAnimation(.spring(response: 0.56, dampingFraction: 0.88, blendDuration: 0.15)) {
                                     nav.selectedID = nil
                                 }
                             } label: {
@@ -940,7 +942,7 @@ struct ContentView: View {
                                 }
                             }
                             .buttonStyle(WoodNavButtonStyle())
-                            .transition(.move(edge: .leading).combined(with: .opacity))
+                            .transition(.opacity)
                         } else {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1005,7 +1007,7 @@ struct ContentView: View {
                             onOpen: { vm.openPartition(part) },
                             onEject: {
                                 vm.ejectPartition(part)
-                                withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
+                                withAnimation(.spring(response: 0.56, dampingFraction: 0.88, blendDuration: 0.15)) {
                                     nav.selectedID = nil
                                 }
                             },
@@ -1017,10 +1019,7 @@ struct ContentView: View {
                                 vm.showToast("已复制挂载路径：\(part.mountPoint)")
                             }
                         )
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.96)),
-                            removal: .opacity.combined(with: .scale(scale: 0.96))
-                        ))
+                        .transition(.opacity)
                     } else {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 24) {
@@ -1031,7 +1030,7 @@ struct ContentView: View {
                                     emptyHint: "架子上暂时没有外置 U 盘或移动硬盘",
                                     namespace: shelfNS
                                 ) { part in
-                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
+                                    withAnimation(.spring(response: 0.56, dampingFraction: 0.88, blendDuration: 0.15)) {
                                         nav.selectedID = part.identifier
                                     }
                                 }
@@ -1044,7 +1043,7 @@ struct ContentView: View {
                                         emptyHint: "",
                                         namespace: shelfNS
                                     ) { part in
-                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
+                                        withAnimation(.spring(response: 0.56, dampingFraction: 0.88, blendDuration: 0.15)) {
                                             nav.selectedID = part.identifier
                                         }
                                     }
