@@ -23,6 +23,7 @@ swiftc -O -parse-as-library \
     -framework SwiftUI \
     -framework AppKit \
     -framework DiskArbitration \
+    "$ROOT_DIR/macos_app/DiskCore.swift" \
     "$ROOT_DIR/macos_app/IDiskApp.swift" \
     -o "$MACOS_DIR/I disk"
 

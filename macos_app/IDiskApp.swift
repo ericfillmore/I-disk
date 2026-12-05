@@ -1,673 +1,144 @@
 import AppKit
-import DiskArbitration
 import Foundation
 import SwiftUI
 
-// MARK: - 统一高级色调（克制工业风）
+// MARK: - iPhone 4 / iOS 6 经典拟物纹理与通用控件
 
-enum Theme {
-    static let brandAccent = Color(red: 0.23, green: 0.51, blue: 0.96) // 精密冷蓝
-    static let iconGradTop = Color(red: 0.14, green: 0.17, blue: 0.22) // 钛空深灰
-    static let iconGradBottom = Color(red: 0.20, green: 0.24, blue: 0.31)
-    static let cardIconBg = Color.primary.opacity(0.06)
-    static let statusReady = Color(red: 0.18, green: 0.72, blue: 0.45)
-    static let statusReadOnly = Color(red: 0.88, green: 0.58, blue: 0.16)
-}
-
-// MARK: - 数据模型
-
-enum FSCategory: String {
-    case nativeRW
-    case ntfs
-    case linuxExt
-    case unknown
-}
-
-enum FormatTarget: String, CaseIterable, Identifiable {
-    case exfat = "ExFAT"
-    case fat32 = "MS-DOS FAT32"
-    case apfs = "APFS"
-    case hfsPlus = "JHFS+"
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .exfat: return "ExFAT（Mac / Windows 通用，推荐）"
-        case .fat32: return "MS-DOS FAT32（兼容老设备，单文件 ≤ 4GB）"
-        case .apfs: return "APFS（仅限 macOS，高速现代格式）"
-        case .hfsPlus: return "Mac OS 扩展日志式 (HFS+)"
+struct PinstripeBackground: View {
+    var body: some View {
+        Canvas { ctx, size in
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Theme.pinstripeBase))
+            var x: CGFloat = 0
+            while x < size.width {
+                ctx.fill(
+                    Path(CGRect(x: x, y: 0, width: 1.5, height: size.height)),
+                    with: .color(Theme.pinstripeLine)
+                )
+                x += 5
+            }
         }
     }
 }
 
-struct PartitionItem: Identifiable, Hashable {
-    var id: String { identifier }
-    let identifier: String
-    let parentDisk: String
-    let deviceNode: String
-    let volumeName: String
-    let fsType: String
-    let fsDisplay: String
-    let content: String
-    let sizeBytes: Int64
-    let usedBytes: Int64?
-    let freeBytes: Int64?
-    let mountPoint: String
-    let isMounted: Bool
-    let isWritable: Bool
-    let isExternal: Bool
-    let protocolName: String
-
-    var sizeHuman: String {
-        ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
-    }
-
-    var usedRatio: Double? {
-        guard let used = usedBytes, sizeBytes > 0 else { return nil }
-        return min(max(Double(used) / Double(sizeBytes), 0), 1)
-    }
-
-    var spaceSummary: String? {
-        guard let used = usedBytes, let free = freeBytes else { return nil }
-        let usedStr = ByteCountFormatter.string(fromByteCount: used, countStyle: .file)
-        let freeStr = ByteCountFormatter.string(fromByteCount: free, countStyle: .file)
-        return "已用 \(usedStr) · 可用 \(freeStr)"
-    }
-
-    var fsCategory: FSCategory {
-        let fs = fsType.lowercased()
-        let disp = fsDisplay.lowercased()
-        let cont = content.lowercased()
-        let nativeSet: Set<String> = [
-            "apfs", "hfs", "exfat", "msdos", "ms-dos",
-            "ms-dos fat32", "ms-dos fat16", "ms-dos fat12", "fat32", "fat16"
-        ]
-        if nativeSet.contains(fs) || nativeSet.contains(disp) {
-            return .nativeRW
+struct EtchedDivider: View {
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(Color.black.opacity(0.12)).frame(height: 1)
+            Rectangle().fill(Color.white.opacity(0.85)).frame(height: 1)
         }
-        if fs.contains("ntfs") || disp.contains("ntfs") || cont.contains("windows_ntfs") {
-            return .ntfs
-        }
-        if fs.contains("ext2") || fs.contains("ext3") || fs.contains("ext4")
-            || disp.contains("ext2") || disp.contains("ext3") || disp.contains("ext4")
-            || cont.contains("linux") {
-            return .linuxExt
-        }
-        return .unknown
     }
 }
 
-struct DriverReport {
-    let hasFuseT: Bool
-    let hasMacFuse: Bool
-    let ntfs3gPath: String?
-    let fuseExt2Path: String?
-    let ext4fusePath: String?
-    let brewPath: String?
-
-    var hasAnyFuse: Bool { hasFuseT || hasMacFuse }
-    var canWriteNTFS: Bool { hasAnyFuse && ntfs3gPath != nil }
-    var canWriteExt: Bool { hasAnyFuse && fuseExt2Path != nil }
-    var canReadExt: Bool { hasAnyFuse && (fuseExt2Path != nil || ext4fusePath != nil) }
-}
-
-struct ToastMessage: Equatable {
-    let text: String
-    let isError: Bool
-}
-
-// MARK: - 系统磁盘与驱动服务
-
-enum DiskService {
-    private static let ignoredContents: Set<String> = [
-        "EFI", "Apple_APFS_ISC", "Apple_APFS_Recovery", "Apple_Boot",
-        "Apple_KernelCoreDump", "Microsoft Reserved"
-    ]
-
-    // 系统内置盘中无需展示的隐藏辅助卷名
-    private static let ignoredSystemVolumeNames: Set<String> = [
-        "Preboot", "Recovery", "VM", "Update", "xART", "iSCPreboot", "Hardware"
-    ]
-
-    private static let extraBinPaths = [
-        "/opt/homebrew/bin", "/opt/homebrew/sbin",
-        "/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/bin"
-    ]
-
-    static func findExecutable(_ name: String) -> String? {
-        let fm = FileManager.default
-        for dir in extraBinPaths {
-            let full = (dir as NSString).appendingPathComponent(name)
-            if fm.isExecutableFile(atPath: full) {
-                return full
-            }
-        }
-        return nil
-    }
-
-    static func detectDrivers() -> DriverReport {
-        let fm = FileManager.default
-        let hasFuseT = [
-            "/Library/Application Support/fuse-t",
-            "/usr/local/lib/libfuse-t.dylib",
-            "/opt/homebrew/lib/libfuse-t.dylib"
-        ].contains { fm.fileExists(atPath: $0) }
-
-        let hasMacFuse = fm.fileExists(atPath: "/Library/Filesystems/macfuse.fs")
-
-        return DriverReport(
-            hasFuseT: hasFuseT,
-            hasMacFuse: hasMacFuse,
-            ntfs3gPath: findExecutable("ntfs-3g"),
-            fuseExt2Path: findExecutable("fuse-ext2"),
-            ext4fusePath: findExecutable("ext4fuse"),
-            brewPath: findExecutable("brew")
-        )
-    }
-
-    static func runProcess(_ launchPath: String, _ arguments: [String]) -> (code: Int32, out: Data, err: String) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: launchPath)
-        task.arguments = arguments
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        task.standardOutput = outPipe
-        task.standardError = errPipe
-
-        do {
-            try task.run()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return (task.terminationStatus, outData, errStr)
-        } catch {
-            return (-1, Data(), error.localizedDescription)
-        }
-    }
-
-    static func runAdminShell(_ shellCommand: String) -> (success: Bool, error: String) {
-        let escaped = shellCommand
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let scriptSource = "do shell script \"\(escaped)\" with administrator privileges"
-        guard let script = NSAppleScript(source: scriptSource) else {
-            return (false, "无法创建系统授权脚本")
-        }
-        var errInfo: NSDictionary?
-        script.executeAndReturnError(&errInfo)
-        if let errInfo {
-            let msg = (errInfo[NSAppleScript.errorMessage] as? String) ?? "管理员授权失败或已取消"
-            return (false, msg)
-        }
-        return (true, "")
-    }
-
-    static func listAllPartitions() throws -> [PartitionItem] {
-        let external = try fetchPartitions(scopeArg: "external", isExternal: true)
-        let internalDisks = (try? fetchPartitions(scopeArg: "internal", isExternal: false)) ?? []
-        return external + internalDisks
-    }
-
-    private static func fetchPartitions(scopeArg: String, isExternal: Bool) throws -> [PartitionItem] {
-        let res = runProcess("/usr/sbin/diskutil", ["list", "-plist", scopeArg])
-        guard res.code == 0 else {
-            throw NSError(domain: "DiskService", code: Int(res.code), userInfo: [
-                NSLocalizedDescriptionKey: res.err.isEmpty ? "无法读取磁盘列表" : res.err
-            ])
-        }
-        guard let root = try PropertyListSerialization.propertyList(from: res.out, format: nil) as? [String: Any],
-              let disks = root["AllDisksAndPartitions"] as? [[String: Any]] else {
-            return []
-        }
-
-        var candidates: [(parent: String, id: String)] = []
-        var seen = Set<String>()
-
-        for disk in disks {
-            let parent = disk["DeviceIdentifier"] as? String ?? ""
-            let parts = disk["Partitions"] as? [[String: Any]] ?? []
-            let apfsVols = disk["APFSVolumes"] as? [[String: Any]] ?? []
-
-            for p in parts {
-                guard let pid = p["DeviceIdentifier"] as? String else { continue }
-                let content = p["Content"] as? String ?? ""
-                if ignoredContents.contains(content) { continue }
-                if content == "Apple_APFS", !apfsVols.isEmpty { continue }
-                if seen.insert(pid).inserted {
-                    candidates.append((parent, pid))
-                }
-            }
-            for v in apfsVols {
-                if let vid = v["DeviceIdentifier"] as? String, seen.insert(vid).inserted {
-                    candidates.append((parent, vid))
-                }
-            }
-            if parts.isEmpty, apfsVols.isEmpty, !parent.isEmpty, seen.insert(parent).inserted {
-                candidates.append((parent, parent))
-            }
-        }
-
-        var items: [PartitionItem] = []
-        for item in candidates {
-            let infoRes = runProcess("/usr/sbin/diskutil", ["info", "-plist", item.id])
-            guard infoRes.code == 0,
-                  let info = try? PropertyListSerialization.propertyList(from: infoRes.out, format: nil) as? [String: Any] else {
-                continue
-            }
-            if let built = buildPartition(parentDisk: item.parent, id: item.id, info: info, isExternal: isExternal) {
-                items.append(built)
-            }
-        }
-        return items
-    }
-
-    private static func buildPartition(parentDisk: String, id: String, info: [String: Any], isExternal: Bool) -> PartitionItem? {
-        let content = (info["Content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if ignoredContents.contains(content) { return nil }
-        if ["GUID_partition_scheme", "FDisk_partition_scheme", "Apple_partition_scheme"].contains(content) {
-            return nil
-        }
-
-        let volNameRaw = (info["VolumeName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !isExternal {
-            // 系统盘过滤掉未挂载的隐藏辅助卷或恢复卷
-            if ignoredSystemVolumeNames.contains(volNameRaw) { return nil }
-            let mpCheck = (info["MountPoint"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if mpCheck.hasPrefix("/System/Volumes/") && mpCheck != "/System/Volumes/Data" {
-                return nil
-            }
-            if volNameRaw.isEmpty && mpCheck.isEmpty { return nil }
-        }
-
-        let fsType = (info["FilesystemType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let fsName = (info["FilesystemName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let fsDisplay = !fsName.isEmpty ? fsName : (!fsType.isEmpty ? fsType : (content.isEmpty ? "未知格式" : content))
-        let mountPoint = (info["MountPoint"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let isMounted = !mountPoint.isEmpty
-        let isWritable = isMounted ? (info["WritableVolume"] as? Bool ?? false) : false
-        let volName = volNameRaw.isEmpty ? "未命名 (\(id))" : volNameRaw
-        let deviceNode = info["DeviceNode"] as? String ?? "/dev/\(id)"
-        let totalSize = (info["TotalSize"] as? NSNumber)?.int64Value ?? (info["Size"] as? NSNumber)?.int64Value ?? 0
-        let proto = (info["BusProtocol"] as? String ?? (isExternal ? "外置存储" : "内置硬盘")).trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // 计算已用与可用容量
-        var usedBytes: Int64? = nil
-        var freeBytes: Int64? = nil
-        var effectiveTotal = totalSize
-
-        if isMounted {
-            if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: mountPoint) {
-                let fsSize = (attrs[.systemSize] as? NSNumber)?.int64Value ?? totalSize
-                let fsFree = (attrs[.systemFreeSize] as? NSNumber)?.int64Value
-                if fsSize > 0 { effectiveTotal = fsSize }
-                if let fsFree {
-                    freeBytes = fsFree
-                    usedBytes = max(effectiveTotal - fsFree, 0)
-                }
-            }
-        } else if let freeSpace = (info["FreeSpace"] as? NSNumber)?.int64Value, effectiveTotal > 0 {
-            freeBytes = freeSpace
-            usedBytes = max(effectiveTotal - freeSpace, 0)
-        }
-
-        return PartitionItem(
-            identifier: id,
-            parentDisk: parentDisk.isEmpty ? id : parentDisk,
-            deviceNode: deviceNode,
-            volumeName: volName,
-            fsType: fsType,
-            fsDisplay: fsDisplay,
-            content: content,
-            sizeBytes: effectiveTotal,
-            usedBytes: usedBytes,
-            freeBytes: freeBytes,
-            mountPoint: mountPoint,
-            isMounted: isMounted,
-            isWritable: isWritable,
-            isExternal: isExternal,
-            protocolName: proto
-        )
-    }
-
-    static func sanitizeName(_ name: String, fallback: String) -> String {
-        let invalid = CharacterSet(charactersIn: "/:\\*?\"<>|")
-        let cleaned = name.components(separatedBy: invalid).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
-            return fallback
-        }
-        return cleaned
-    }
-
-    static func chooseMountPoint(volumeName: String, identifier: String) -> String {
-        let base = "/Volumes/" + sanitizeName(volumeName, fallback: "udisk_\(identifier)")
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: base) { return base }
-        var idx = 1
-        while fm.fileExists(atPath: "\(base)_\(idx)") {
-            idx += 1
-        }
-        return "\(base)_\(idx)"
-    }
-
-    static func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    static func openInFinder(_ path: String) {
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
-    }
-
-    static func mountAndOpen(part: PartitionItem, drivers: DriverReport) -> (ok: Bool, message: String, needsDriverGuide: Bool) {
-        switch part.fsCategory {
-        case .nativeRW:
-            if part.isMounted && (part.isWritable || !part.isExternal) {
-                openInFinder(part.mountPoint)
-                return (true, "已在 Finder 中打开「\(part.volumeName)」", false)
-            }
-            let res = runProcess("/usr/sbin/diskutil", ["mount", part.deviceNode])
-            if res.code != 0 {
-                return (false, res.err.isEmpty ? "挂载失败" : res.err, false)
-            }
-            if let refreshed = try? listAllPartitions().first(where: { $0.identifier == part.identifier }),
-               !refreshed.mountPoint.isEmpty {
-                openInFinder(refreshed.mountPoint)
-                return (true, "已挂载并打开「\(refreshed.volumeName)」", false)
-            }
-            return (false, "挂载成功但未找到挂载路径", false)
-
-        case .ntfs:
-            if part.isMounted && part.isWritable {
-                openInFinder(part.mountPoint)
-                return (true, "已在 Finder 中打开可读写 NTFS「\(part.volumeName)」", false)
-            }
-            guard drivers.canWriteNTFS, let ntfs3g = drivers.ntfs3gPath else {
-                return (false, "缺少 NTFS 写入驱动（macFUSE + ntfs-3g）", true)
-            }
-            let mp = chooseMountPoint(volumeName: part.volumeName, identifier: part.identifier)
-            let label = sanitizeName(part.volumeName, fallback: "NTFS_Disk")
-            var cmds: [String] = []
-            if part.isMounted {
-                cmds.append("/usr/sbin/diskutil unmount \(shellQuote(part.deviceNode)) || /sbin/umount \(shellQuote(part.mountPoint))")
-            }
-            cmds.append("mkdir -p \(shellQuote(mp))")
-            cmds.append("\(shellQuote(ntfs3g)) \(shellQuote(part.deviceNode)) \(shellQuote(mp)) -o local,allow_other,auto_xattr,volname=\(shellQuote(label))")
-            let authRes = runAdminShell(cmds.joined(separator: " && "))
-            if authRes.success {
-                openInFinder(mp)
-                return (true, "已以可读写模式挂载并打开「\(part.volumeName)」", false)
-            }
-            _ = runAdminShell("rmdir \(shellQuote(mp)) 2>/dev/null || true")
-            return (false, authRes.error, false)
-
-        case .linuxExt:
-            if part.isMounted {
-                openInFinder(part.mountPoint)
-                return (true, "已在 Finder 中打开「\(part.volumeName)」", false)
-            }
-            if drivers.canWriteExt, let fuseExt2 = drivers.fuseExt2Path {
-                let mp = chooseMountPoint(volumeName: part.volumeName, identifier: part.identifier)
-                let cmd = "mkdir -p \(shellQuote(mp)) && \(shellQuote(fuseExt2)) \(shellQuote(part.deviceNode)) \(shellQuote(mp)) -o rw+"
-                let authRes = runAdminShell(cmd)
-                if authRes.success {
-                    openInFinder(mp)
-                    return (true, "已以读写模式挂载 Linux 分区「\(part.volumeName)」", false)
-                }
-                return (false, authRes.error, false)
-            }
-            if drivers.canReadExt, let ext4fuse = drivers.ext4fusePath {
-                let mp = chooseMountPoint(volumeName: part.volumeName, identifier: part.identifier)
-                let cmd = "mkdir -p \(shellQuote(mp)) && \(shellQuote(ext4fuse)) \(shellQuote(part.deviceNode)) \(shellQuote(mp)) -o allow_other"
-                let authRes = runAdminShell(cmd)
-                if authRes.success {
-                    openInFinder(mp)
-                    return (true, "已以只读模式挂载「\(part.volumeName)」", false)
-                }
-                return (false, authRes.error, false)
-            }
-            return (false, "缺少 Linux ext2/3/4 驱动", true)
-
-        case .unknown:
-            let res = runProcess("/usr/sbin/diskutil", ["mount", part.deviceNode])
-            if res.code == 0,
-               let refreshed = try? listAllPartitions().first(where: { $0.identifier == part.identifier }),
-               !refreshed.mountPoint.isEmpty {
-                openInFinder(refreshed.mountPoint)
-                return (true, "已打开「\(refreshed.volumeName)」", false)
-            }
-            return (false, "暂不支持或无法挂载该格式（\(part.fsDisplay)）", false)
-        }
-    }
-
-    static func ejectDisk(part: PartitionItem) -> (ok: Bool, message: String) {
-        guard part.isExternal else {
-            return (false, "系统内置磁盘不允许弹出")
-        }
-        if part.isMounted {
-            let unm = runProcess("/usr/sbin/diskutil", ["unmount", part.deviceNode])
-            if unm.code != 0 {
-                let auth = runAdminShell("/sbin/umount \(shellQuote(part.mountPoint))")
-                if !auth.success {
-                    return (false, "卸载失败：\(auth.error)")
-                }
-            }
-        }
-        let parentNode = "/dev/\(part.parentDisk)"
-        let ej = runProcess("/usr/sbin/diskutil", ["eject", parentNode])
-        if ej.code == 0 {
-            return (true, "已安全弹出「\(part.volumeName)」，现在可以拔出 U 盘")
-        }
-        return (false, ej.err.isEmpty ? "弹出磁盘失败" : ej.err)
-    }
-
-    static func renameVolume(part: PartitionItem, newName: String) -> (ok: Bool, message: String) {
-        guard part.isExternal else {
-            return (false, "为保障系统安全，禁止修改系统盘名称")
-        }
-        let cleaned = sanitizeName(newName, fallback: "")
-        guard !cleaned.isEmpty else {
-            return (false, "卷名不能为空或包含非法字符")
-        }
-        let res = runProcess("/usr/sbin/diskutil", ["rename", part.deviceNode, cleaned])
-        if res.code == 0 {
-            return (true, "已将卷名修改为「\(cleaned)」")
-        }
-        return (false, res.err.isEmpty ? "修改卷名失败（NTFS 格式需先格式化为 ExFAT/APFS 才可改名）" : res.err)
-    }
-
-    static func formatVolume(part: PartitionItem, format: FormatTarget, newName: String) -> (ok: Bool, message: String) {
-        guard part.isExternal else {
-            return (false, "安全拦截：严禁格式化系统内置磁盘")
-        }
-        let cleaned = sanitizeName(newName, fallback: "I-DISK")
-        let finalName = format == .fat32 ? String(cleaned.prefix(11)).uppercased() : cleaned
-
-        // 若当前是 FUSE 挂载的 NTFS，先尝试卸载
-        if part.isMounted {
-            let unm = runProcess("/usr/sbin/diskutil", ["unmount", part.deviceNode])
-            if unm.code != 0 {
-                _ = runAdminShell("/sbin/umount \(shellQuote(part.mountPoint))")
-            }
-        }
-
-        let res = runProcess("/usr/sbin/diskutil", ["eraseVolume", format.rawValue, finalName, part.deviceNode])
-        if res.code == 0 {
-            return (true, "已成功格式化为 \(format.rawValue)（卷名：\(finalName)）")
-        }
-        return (false, res.err.isEmpty ? "格式化失败，请确认设备未被其他程序占用" : res.err)
-    }
-}
-
-// MARK: - 状态管理
-
-@MainActor
-final class AppViewModel: ObservableObject {
-    static let shared = AppViewModel()
-
-    @Published var partitions: [PartitionItem] = []
-    @Published var drivers: DriverReport = DiskService.detectDrivers()
-    @Published var isLoading = false
-    @Published var busyID: String? = nil
-    @Published var showDoctor = false
-    @Published var formatTargetPart: PartitionItem? = nil
-    @Published var renameTargetPart: PartitionItem? = nil
-    @Published var toast: ToastMessage? = nil
-
-    private var daSession: DASession?
-    private var debounceTask: Task<Void, Never>?
-    private var workspaceObservers: [NSObjectProtocol] = []
-
-    var externalPartitions: [PartitionItem] {
-        partitions.filter { $0.isExternal }
-    }
-
-    var internalPartitions: [PartitionItem] {
-        partitions.filter { !$0.isExternal }
-    }
-
-    private init() {
-        startDiskMonitoring()
-        refresh()
-    }
-
-    private func startDiskMonitoring() {
-        if let session = DASessionCreate(kCFAllocatorDefault) {
-            self.daSession = session
-            let context = Unmanaged.passUnretained(self).toOpaque()
-            let callback: @convention(c) (DADisk, UnsafeMutableRawPointer?) -> Void = { _, ctx in
-                guard let ctx else { return }
-                let vm = Unmanaged<AppViewModel>.fromOpaque(ctx).takeUnretainedValue()
-                Task { @MainActor in
-                    vm.scheduleDebouncedRefresh()
-                }
-            }
-            DARegisterDiskAppearedCallback(session, nil, callback, context)
-            DARegisterDiskDisappearedCallback(session, nil, callback, context)
-            DASessionSetDispatchQueue(session, DispatchQueue.main)
-        }
-
-        let nc = NSWorkspace.shared.notificationCenter
-        for name in [
-            NSWorkspace.didMountNotification,
-            NSWorkspace.didUnmountNotification,
-            NSWorkspace.didRenameVolumeNotification
-        ] {
-            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    self?.scheduleDebouncedRefresh()
-                }
-            }
-            workspaceObservers.append(obs)
-        }
-    }
-
-    func scheduleDebouncedRefresh() {
-        debounceTask?.cancel()
-        debounceTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            if !Task.isCancelled {
-                self.refresh()
-            }
-        }
-    }
-
-    func refresh() {
-        isLoading = true
-        Task.detached(priority: .userInitiated) {
-            let drv = DiskService.detectDrivers()
-            do {
-                let list = try DiskService.listAllPartitions()
-                await MainActor.run {
-                    self.drivers = drv
-                    self.partitions = list
-                    self.isLoading = false
-                }
-            } catch {
-                await MainActor.run {
-                    self.drivers = drv
-                    self.isLoading = false
-                    self.showToast(error.localizedDescription, isError: true)
-                }
-            }
-        }
-    }
-
-    func openPartition(_ part: PartitionItem) {
-        busyID = part.identifier
-        let currentDrivers = drivers
-        Task.detached(priority: .userInitiated) {
-            let result = DiskService.mountAndOpen(part: part, drivers: currentDrivers)
-            await MainActor.run {
-                self.busyID = nil
-                if result.needsDriverGuide {
-                    self.showDoctor = true
-                }
-                self.showToast(result.message, isError: !result.ok)
-                self.refresh()
-            }
-        }
-    }
-
-    func ejectPartition(_ part: PartitionItem) {
-        busyID = part.identifier
-        Task.detached(priority: .userInitiated) {
-            let result = DiskService.ejectDisk(part: part)
-            await MainActor.run {
-                self.busyID = nil
-                self.showToast(result.message, isError: !result.ok)
-                self.refresh()
-            }
-        }
-    }
-
-    func renamePartition(_ part: PartitionItem, to newName: String) {
-        busyID = part.identifier
-        Task.detached(priority: .userInitiated) {
-            let result = DiskService.renameVolume(part: part, newName: newName)
-            await MainActor.run {
-                self.busyID = nil
-                self.renameTargetPart = nil
-                self.showToast(result.message, isError: !result.ok)
-                self.refresh()
-            }
-        }
-    }
-
-    func formatPartition(_ part: PartitionItem, format: FormatTarget, newName: String) {
-        busyID = part.identifier
-        Task.detached(priority: .userInitiated) {
-            let result = DiskService.formatVolume(part: part, format: format, newName: newName)
-            await MainActor.run {
-                self.busyID = nil
-                self.formatTargetPart = nil
-                self.showToast(result.message, isError: !result.ok)
-                self.refresh()
-            }
-        }
-    }
-
-    func showToast(_ text: String, isError: Bool = false) {
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            toast = ToastMessage(text: text, isError: isError)
-        }
-        Task {
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            await MainActor.run {
-                if self.toast?.text == text {
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        self.toast = nil
+struct GlossyNavButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .bold))
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.6), radius: 0, y: -1)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: configuration.isPressed
+                                    ? [Color(red: 0.16, green: 0.25, blue: 0.37), Color(red: 0.24, green: 0.36, blue: 0.52)]
+                                    : [Color(red: 0.42, green: 0.54, blue: 0.70), Color(red: 0.22, green: 0.34, blue: 0.49)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    // 顶部高光玻璃
+                    VStack(spacing: 0) {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.white.opacity(configuration.isPressed ? 0.06 : 0.22))
+                            .frame(height: 13)
+                            .padding(.horizontal, 1)
+                            .padding(.top, 1)
+                        Spacer()
                     }
                 }
-            }
-        }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.black.opacity(0.45), lineWidth: 1)
+            )
+            .shadow(color: .white.opacity(0.28), radius: 0, y: 1)
     }
 }
 
-// MARK: - UI 组件
+struct GlossyBlueButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5, weight: .bold))
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.45), radius: 0, y: -1)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: configuration.isPressed
+                                    ? [Color(red: 0.12, green: 0.33, blue: 0.68), Color(red: 0.20, green: 0.48, blue: 0.86)]
+                                    : [Color(red: 0.32, green: 0.62, blue: 0.98), Color(red: 0.11, green: 0.38, blue: 0.82)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    VStack(spacing: 0) {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.48), Color.white.opacity(0.08)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .frame(height: 14)
+                            .padding(.horizontal, 1)
+                            .padding(.top, 1)
+                        Spacer()
+                    }
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color(red: 0.08, green: 0.26, blue: 0.58), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.18), radius: 1.5, y: 1)
+    }
+}
 
-struct StatusBadge: View {
+struct SilverBevelButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(Color(red: 0.18, green: 0.21, blue: 0.26))
+            .shadow(color: .white.opacity(0.8), radius: 0, y: 1)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: configuration.isPressed
+                                ? [Color(white: 0.80), Color(white: 0.90)]
+                                : [Color(white: 0.99), Color(white: 0.86)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color(white: 0.62), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.10), radius: 1, y: 1)
+    }
+}
+
+struct SkeuoBadge: View {
     let text: String
     let color: Color
 
@@ -675,16 +146,78 @@ struct StatusBadge: View {
         HStack(spacing: 5) {
             Circle()
                 .fill(color)
-                .frame(width: 6, height: 6)
+                .frame(width: 7, height: 7)
+                .shadow(color: color.opacity(0.5), radius: 2)
             Text(text)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(color)
         }
-        .foregroundStyle(color)
         .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(color.opacity(0.12), in: Capsule())
+        .padding(.vertical, 3)
+        .background(
+            Capsule()
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white, Color(white: 0.93)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(color.opacity(0.35), lineWidth: 1)
+        )
     }
 }
+
+struct AquaProgressBar: View {
+    let ratio: Double
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                // 凹陷玻璃槽底
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(white: 0.78), Color(white: 0.91)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.22), lineWidth: 1)
+                    )
+
+                // 高光液体填充条
+                let fillWidth = max(geo.size.width * ratio, 6)
+                ZStack(alignment: .top) {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [tint.opacity(0.85), tint],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color.white.opacity(0.42))
+                        .frame(height: 4)
+                        .padding(.horizontal, 1)
+                        .padding(.top, 1)
+                }
+                .frame(width: fillWidth)
+                .padding(1)
+            }
+        }
+        .frame(height: 11)
+    }
+}
+
+// MARK: - 拟物风磁盘卡片
 
 final class HoverState: ObservableObject {
     @Published var isHovered = false
@@ -705,11 +238,11 @@ struct DiskCardView: View {
     private var statusBadge: (String, Color) {
         if part.isMounted {
             if !part.isExternal {
-                return ("系统卷", .secondary)
+                return ("系统盘", Color(white: 0.42))
             }
             return part.isWritable ? ("可读写", Theme.statusReady) : ("只读", Theme.statusReadOnly)
         }
-        return ("未挂载", .secondary)
+        return ("未挂载", Color(white: 0.48))
     }
 
     private var primaryTitle: String {
@@ -717,100 +250,109 @@ struct DiskCardView: View {
             return "打开"
         }
         if part.fsCategory == .ntfs && !drivers.canWriteNTFS {
-            return "安装驱动"
+            return "装驱动"
         }
         if part.fsCategory == .linuxExt && !drivers.canReadExt {
-            return "安装驱动"
+            return "装驱动"
         }
         return "读写打开"
     }
 
-    private var barColor: Color {
+    private var barTint: Color {
         guard let ratio = part.usedRatio else { return Theme.brandAccent }
-        if ratio > 0.9 { return .red }
+        if ratio > 0.9 { return Color(red: 0.85, green: 0.22, blue: 0.20) }
         if ratio > 0.78 { return Theme.statusReadOnly }
         return Theme.brandAccent
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 14) {
-                // 统一冷峻工业风圆角图标块
+                // 拟物金属质感小硬盘图标块
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Theme.cardIconBg)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(white: 0.94), Color(white: 0.78)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(Color(white: 0.58), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.15), radius: 2, y: 1)
                     Image(systemName: part.isExternal ? "externaldrive.fill" : "internaldrive.fill")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(part.isExternal ? Theme.brandAccent : .secondary)
+                        .font(.system(size: 21, weight: .medium))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: part.isExternal
+                                    ? [Color(red: 0.25, green: 0.50, blue: 0.88), Color(red: 0.14, green: 0.34, blue: 0.68)]
+                                    : [Color(white: 0.45), Color(white: 0.28)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .shadow(color: .white.opacity(0.75), radius: 0, y: 1)
                 }
                 .frame(width: 48, height: 48)
 
-                // 中间信息区
+                // 信息区
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(part.volumeName)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(Color(white: 0.14))
                             .lineLimit(1)
-                        StatusBadge(text: statusBadge.0, color: statusBadge.1)
+                        SkeuoBadge(text: statusBadge.0, color: statusBadge.1)
                     }
 
                     HStack(spacing: 6) {
                         Text(part.fsDisplay)
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(white: 0.28))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .background(Color(white: 0.91), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Color(white: 0.78), lineWidth: 1))
                         Text("·")
-                            .foregroundStyle(.tertiary)
                         Text(part.sizeHuman)
                         Text("·")
-                            .foregroundStyle(.tertiary)
                         Text(part.protocolName)
                         Text("·")
-                            .foregroundStyle(.tertiary)
                         Text(part.identifier)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                     }
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(white: 0.38))
                     .lineLimit(1)
                 }
 
                 Spacer(minLength: 10)
 
-                // 右侧操作按钮组
-                HStack(spacing: 6) {
-                    Button(action: onOpen) {
-                        HStack(spacing: 5) {
-                            if isBusy {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "folder.fill")
-                                    .font(.system(size: 11.5))
-                            }
-                            Text(primaryTitle)
-                                .font(.system(size: 12.5, weight: .semibold))
-                        }
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 7.5)
-                        .background(
-                            part.isExternal ? Theme.brandAccent : Color.primary.opacity(0.09),
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        )
-                        .foregroundStyle(part.isExternal ? Color.white : Color.primary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy)
-
+                // 右侧拟物立体按钮组
+                HStack(spacing: 7) {
                     if part.isExternal {
+                        Button(action: onOpen) {
+                            HStack(spacing: 5) {
+                                if isBusy {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "folder.fill").font(.system(size: 11))
+                                }
+                                Text(primaryTitle)
+                            }
+                        }
+                        .buttonStyle(GlossyBlueButtonStyle())
+                        .disabled(isBusy)
+
                         Button(action: onEject) {
                             Image(systemName: "eject.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .frame(width: 32, height: 30)
-                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .font(.system(size: 11.5))
+                                .frame(width: 32, height: 29)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SilverBevelButtonStyle())
                         .help("安全弹出 U 盘")
                         .disabled(isBusy)
 
@@ -823,32 +365,38 @@ struct DiskCardView: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 30, height: 30)
-                                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(Color(white: 0.25))
+                                .frame(width: 30, height: 29)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(LinearGradient(colors: [Color.white, Color(white: 0.86)], startPoint: .top, endPoint: .bottom))
+                                )
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color(white: 0.62), lineWidth: 1))
                         }
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 30, height: 29)
+                        .disabled(isBusy)
+                    } else {
+                        Button(action: onOpen) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "folder.fill").font(.system(size: 11))
+                                Text(primaryTitle)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6.5)
+                        }
+                        .buttonStyle(SilverBevelButtonStyle())
                         .disabled(isBusy)
                     }
                 }
             }
 
-            // 容量使用率圆角进度条 + 路径信息
             if let ratio = part.usedRatio, let space = part.spaceSummary {
+                EtchedDivider()
                 VStack(alignment: .leading, spacing: 5) {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(Color.primary.opacity(0.07))
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(barColor.opacity(0.85))
-                                .frame(width: max(geo.size.width * ratio, 4))
-                        }
-                    }
-                    .frame(height: 5)
-
+                    AquaProgressBar(ratio: ratio, tint: barTint)
                     HStack {
                         Text(space)
                         Spacer()
@@ -858,28 +406,35 @@ struct DiskCardView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(white: 0.40))
                 }
             } else if part.isMounted {
+                EtchedDivider()
                 Text(part.mountPoint)
                     .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Color(white: 0.42))
                     .lineLimit(1)
             }
         }
-        .padding(15)
+        .padding(14)
         .background(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(.background.opacity(hover.isHovered ? 0.96 : 0.84))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white, Color(red: 0.96, green: 0.97, blue: 0.98)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .strokeBorder(Color.primary.opacity(hover.isHovered ? 0.14 : 0.07), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(hover.isHovered ? Theme.brandAccent.opacity(0.6) : Theme.cardBorder, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(hover.isHovered ? 0.07 : 0.03), radius: hover.isHovered ? 10 : 5, y: 2)
+        .shadow(color: .black.opacity(hover.isHovered ? 0.22 : 0.14), radius: hover.isHovered ? 5 : 3, y: 2)
         .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(.easeInOut(duration: 0.12)) {
                 hover.isHovered = hovering
             }
         }
@@ -894,32 +449,32 @@ struct SectionHeaderView: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundStyle(Color(red: 0.26, green: 0.30, blue: 0.38))
+                .shadow(color: .white.opacity(0.85), radius: 0, y: 1)
             Text("\(count)")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(Color(red: 0.28, green: 0.34, blue: 0.44))
                 .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Color.primary.opacity(0.07), in: Capsule())
-                .foregroundStyle(.secondary)
+                .padding(.vertical, 1.5)
+                .background(Color.white.opacity(0.75), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.black.opacity(0.15), lineWidth: 1))
             Spacer()
             Text(subtitle)
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color(red: 0.36, green: 0.40, blue: 0.48))
+                .shadow(color: .white.opacity(0.85), radius: 0, y: 1)
         }
         .padding(.horizontal, 2)
     }
 }
 
-// MARK: - 格式化与改名弹窗
+// MARK: - 弹窗（格式化 / 改名 / 驱动诊断）
 
 final class FormatFormState: ObservableObject {
     @Published var volumeName: String
     @Published var selectedFormat: FormatTarget = .exfat
-
-    init(initialName: String) {
-        self.volumeName = initialName
-    }
+    init(initialName: String) { self.volumeName = initialName }
 }
 
 struct FormatSheetView: View {
@@ -940,10 +495,7 @@ struct FormatSheetView: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(Color.red.opacity(0.12))
                     .frame(width: 40, height: 40)
-                    .overlay(
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                    )
+                    .overlay(Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red))
                 VStack(alignment: .leading, spacing: 2) {
                     Text("格式化外置分区「\(part.volumeName)」")
                         .font(.system(size: 16, weight: .bold))
@@ -958,18 +510,15 @@ struct FormatSheetView: View {
                 .foregroundStyle(.red)
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("新卷名称")
-                    .font(.system(size: 12.5, weight: .semibold))
-                TextField("例如：I-DISK", text: $form.volumeName)
-                    .textFieldStyle(.roundedBorder)
+                Text("新卷名称").font(.system(size: 12.5, weight: .semibold))
+                TextField("例如：I-DISK", text: $form.volumeName).textFieldStyle(.roundedBorder)
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("目标文件系统格式")
-                    .font(.system(size: 12.5, weight: .semibold))
+                Text("目标文件系统格式").font(.system(size: 12.5, weight: .semibold))
                 Picker("", selection: $form.selectedFormat) {
                     ForEach(FormatTarget.allCases) { fmt in
                         Text(fmt.displayName).tag(fmt)
@@ -989,7 +538,6 @@ struct FormatSheetView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
             }
-            .padding(.top, 4)
         }
         .padding(22)
         .frame(width: 440)
@@ -1015,22 +563,17 @@ struct RenameSheetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("修改卷名")
-                .font(.system(size: 16, weight: .bold))
+            Text("修改卷名").font(.system(size: 16, weight: .bold))
             Text("设备：\(part.deviceNode)（\(part.fsDisplay)）")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-            TextField("输入新名称", text: $form.name)
-                .textFieldStyle(.roundedBorder)
+            TextField("输入新名称", text: $form.name).textFieldStyle(.roundedBorder)
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("保存") {
-                    onConfirm(form.name)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(form.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存") { onConfirm(form.name) }
+                    .buttonStyle(GlossyBlueButtonStyle())
+                    .disabled(form.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(22)
@@ -1047,15 +590,13 @@ struct DoctorSheetView: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("系统驱动与环境诊断")
-                        .font(.system(size: 18, weight: .bold))
+                    Text("系统驱动与环境诊断").font(.system(size: 18, weight: .bold))
                     Text("FAT32 / ExFAT / APFS / HFS+ 原生可写；NTFS / ext4 需开源驱动支持")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("完成") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
 
             VStack(spacing: 8) {
@@ -1066,7 +607,8 @@ struct DoctorSheetView: View {
                 DriverRow(name: "fuse-ext2 / ext4fuse（Linux ext）", ready: drivers.fuseExt2Path != nil || drivers.ext4fusePath != nil, detail: drivers.fuseExt2Path ?? drivers.ext4fusePath ?? "未安装")
             }
             .padding(14)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(Color.black.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.black.opacity(0.1), lineWidth: 1))
 
             if !drivers.canWriteNTFS {
                 VStack(alignment: .leading, spacing: 8) {
@@ -1079,14 +621,11 @@ struct DoctorSheetView: View {
                             .lineLimit(2)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("复制命令") {
-                            onCopy(installCmd)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        Button("复制命令") { onCopy(installCmd) }
+                            .buttonStyle(GlossyBlueButtonStyle())
                     }
                     .padding(10)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color.black.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
             }
         }
@@ -1104,101 +643,103 @@ struct DriverRow: View {
         HStack {
             Image(systemName: ready ? "checkmark.circle.fill" : "minus.circle")
                 .foregroundStyle(ready ? Theme.statusReady : .secondary)
-            Text(name)
-                .font(.system(size: 13, weight: .medium))
+            Text(name).font(.system(size: 13, weight: .medium))
             Spacer()
-            Text(detail)
-                .font(.system(size: 11.5, design: .monospaced))
-                .foregroundStyle(.secondary)
+            Text(detail).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(.secondary)
         }
     }
 }
 
-// MARK: - 主窗口
+// MARK: - 主窗口（经典 iPhone 4 钢蓝高光导航栏 + 条纹底）
 
 struct ContentView: View {
     @ObservedObject var vm = AppViewModel.shared
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            VisualEffectBackground()
+            PinstripeBackground()
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // 顶部栏
-                HStack(spacing: 14) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Theme.iconGradTop, Theme.iconGradBottom],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-                            )
-                        Image(systemName: "externaldrive.fill.badge.checkmark")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(width: 40, height: 40)
-                    .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("I disk")
-                            .font(.system(size: 18, weight: .bold))
-                        Text("macOS 磁盘与多格式 U 盘管理")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                // iPhone 4 / iOS 6 经典高光玻璃钢蓝导航栏
+                ZStack {
+                    LinearGradient(
+                        colors: [Theme.navTop, Theme.navMid, Theme.navBot],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    VStack(spacing: 0) {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.28))
+                            .frame(height: 1)
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.22), Color.white.opacity(0.04)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 28)
+                        Spacer()
+                        Rectangle()
+                            .fill(Color.black.opacity(0.45))
+                            .frame(height: 1)
                     }
 
-                    Spacer()
-
-                    Button {
-                        vm.showDoctor = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(vm.drivers.canWriteNTFS ? Theme.statusReady : Theme.statusReadOnly)
-                                .frame(width: 7, height: 7)
-                            Text("驱动诊断")
-                                .font(.system(size: 12.5, weight: .medium))
+                    HStack(spacing: 12) {
+                        // 左侧微缩拟物硬盘徽章
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(LinearGradient(colors: [Color(white: 0.92), Color(white: 0.72)], startPoint: .top, endPoint: .bottom))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.black.opacity(0.4), lineWidth: 1))
+                            Image(systemName: "externaldrive.fill.badge.checkmark")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.16, green: 0.30, blue: 0.48))
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
+                        .frame(width: 32, height: 32)
+                        .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
 
-                    Button {
-                        vm.refresh()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("刷新")
-                                .font(.system(size: 12.5, weight: .medium))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("I disk")
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.65), radius: 0, y: -1)
+                            Text("macOS 经典拟物磁盘管理")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.82))
+                                .shadow(color: .black.opacity(0.5), radius: 0, y: -1)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+
+                        Spacer()
+
+                        Button {
+                            vm.showDoctor = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(vm.drivers.canWriteNTFS ? Color(red: 0.32, green: 0.92, blue: 0.48) : Color(red: 0.98, green: 0.72, blue: 0.22))
+                                    .frame(width: 7, height: 7)
+                                Text("驱动诊断")
+                            }
+                        }
+                        .buttonStyle(GlossyNavButtonStyle())
+
+                        Button {
+                            vm.refresh()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.clockwise")
+                                Text("刷新")
+                            }
+                        }
+                        .buttonStyle(GlossyNavButtonStyle())
+                        .disabled(vm.isLoading)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(vm.isLoading)
+                    .padding(.horizontal, 20)
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 20)
-                .padding(.bottom, 16)
+                .frame(height: 60)
 
-                Divider().opacity(0.5)
-
-                // 分区列表（外置 + 系统内置分开展示）
+                // 分区列表
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
-                        // 第一分区：外置存储设备
                         VStack(alignment: .leading, spacing: 10) {
                             SectionHeaderView(
                                 title: "外置存储设备",
@@ -1210,22 +751,21 @@ struct ContentView: View {
                                 HStack(spacing: 14) {
                                     Image(systemName: "externaldrive.badge.plus")
                                         .font(.system(size: 24))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(Color(white: 0.42))
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text("暂未插入外置 U 盘或移动硬盘")
-                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .font(.system(size: 13.5, weight: .bold))
+                                            .foregroundStyle(Color(white: 0.20))
                                         Text("插入后将自动识别，支持 FAT32 / ExFAT / APFS / HFS+ / NTFS / ext4")
                                             .font(.system(size: 11.5))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(Color(white: 0.44))
                                     }
                                     Spacer()
                                 }
                                 .padding(18)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                        .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
-                                )
+                                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.cardBorder, lineWidth: 1))
+                                .shadow(color: .black.opacity(0.10), radius: 2, y: 1)
                             } else {
                                 ForEach(vm.externalPartitions) { part in
                                     DiskCardView(
@@ -1246,7 +786,6 @@ struct ContentView: View {
                             }
                         }
 
-                        // 第二分区：系统内置硬盘
                         if !vm.internalPartitions.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
                                 SectionHeaderView(
@@ -1270,28 +809,31 @@ struct ContentView: View {
                             }
                         }
                     }
-                    .padding(24)
+                    .padding(22)
                 }
             }
 
-            // 悬浮圆角 Toast
+            // 拟物风悬浮提示条
             if let toast = vm.toast {
                 HStack(spacing: 8) {
                     Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(toast.isError ? .red : Theme.statusReady)
+                        .foregroundStyle(toast.isError ? Color.red : Color(red: 0.35, green: 0.92, blue: 0.48))
                     Text(toast.text)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.regularMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.1), lineWidth: 1))
-                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-                .padding(.bottom, 18)
+                .padding(.vertical, 9)
+                .background(
+                    Capsule().fill(Color.black.opacity(0.80))
+                )
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+                .padding(.bottom, 16)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .frame(minWidth: 700, minHeight: 520)
+        .frame(minWidth: 700, minHeight: 540)
         .sheet(isPresented: $vm.showDoctor) {
             DoctorSheetView(drivers: vm.drivers) { cmd in
                 NSPasteboard.general.clearContents()
@@ -1312,7 +854,7 @@ struct ContentView: View {
     }
 }
 
-// MARK: - 顶部菜单栏面板（分区分组显示所有硬盘）
+// MARK: - 顶部菜单栏面板（拟物风格分区分组显示）
 
 struct MenuBarContentView: View {
     @ObservedObject var vm = AppViewModel.shared
@@ -1320,84 +862,87 @@ struct MenuBarContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 顶部栏
-            HStack(spacing: 10) {
-                Image(systemName: "externaldrive.fill.badge.checkmark")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Theme.brandAccent)
-                Text("I disk")
-                    .font(.system(size: 14, weight: .bold))
-                Text("\(vm.partitions.count)")
-                    .font(.system(size: 11, weight: .semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.08), in: Capsule())
-                Spacer()
-                Button {
-                    vm.refresh()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .semibold))
+            // 迷你钢蓝导航栏
+            ZStack {
+                LinearGradient(colors: [Theme.navTop, Theme.navBot], startPoint: .top, endPoint: .bottom)
+                HStack(spacing: 8) {
+                    Image(systemName: "externaldrive.fill.badge.checkmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("I disk")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.6), radius: 0, y: -1)
+                    Text("\(vm.partitions.count)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.black.opacity(0.28), in: Capsule())
+                    Spacer()
+                    Button {
+                        vm.refresh()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .bold))
+                    }
+                    .buttonStyle(GlossyNavButtonStyle())
+                    .disabled(vm.isLoading)
                 }
-                .buttonStyle(.plain)
-                .disabled(vm.isLoading)
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .frame(height: 42)
 
-            Divider().opacity(0.5)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    // 外置存储区
-                    VStack(alignment: .leading, spacing: 6) {
+            ZStack {
+                PinstripeBackground()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
                         Text("外置存储 (\(vm.externalPartitions.count))")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(Color(white: 0.30))
+                            .shadow(color: .white.opacity(0.8), radius: 0, y: 1)
 
                         if vm.externalPartitions.isEmpty {
                             Text("暂未插入外置 U 盘")
                                 .font(.system(size: 12))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(Color(white: 0.45))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(10)
-                                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .background(Color.white.opacity(0.9), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.cardBorder, lineWidth: 1))
                         } else {
                             ForEach(vm.externalPartitions) { part in
                                 MenuBarDiskRow(part: part, vm: vm)
                             }
                         }
-                    }
 
-                    // 系统内置磁盘区
-                    if !vm.internalPartitions.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
+                        if !vm.internalPartitions.isEmpty {
                             Text("系统内置 (\(vm.internalPartitions.count))")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 4)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Color(white: 0.30))
+                                .shadow(color: .white.opacity(0.8), radius: 0, y: 1)
+                                .padding(.top, 2)
 
                             ForEach(vm.internalPartitions) { part in
                                 MenuBarDiskRow(part: part, vm: vm)
                             }
                         }
                     }
+                    .padding(12)
                 }
-                .padding(12)
+                .frame(maxHeight: 330)
             }
-            .frame(maxHeight: 340)
 
-            Divider().opacity(0.5)
+            EtchedDivider()
 
-            // 底部快捷栏
+            // 底部拉丝金属工具栏
             HStack {
                 Button("打开主窗口") {
                     NSApp.activate(ignoringOtherApps: true)
                     openWindow(id: "main")
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
+                .buttonStyle(SilverBevelButtonStyle())
+                .controlSize(.small)
 
                 Spacer()
 
@@ -1407,21 +952,21 @@ struct MenuBarContentView: View {
                     vm.showDoctor = true
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color(white: 0.25))
 
-                Text("·")
-                    .foregroundStyle(.tertiary)
+                Text("·").foregroundStyle(Color(white: 0.55))
 
                 Button("退出") {
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color(white: 0.25))
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(LinearGradient(colors: [Color(white: 0.92), Color(white: 0.82)], startPoint: .top, endPoint: .bottom))
         }
         .frame(width: 360)
     }
@@ -1432,76 +977,68 @@ struct MenuBarDiskRow: View {
     @ObservedObject var vm: AppViewModel
 
     var body: some View {
-        HStack(spacing: 10) {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.06))
-                .frame(width: 32, height: 32)
+        HStack(spacing: 9) {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(LinearGradient(colors: [Color(white: 0.94), Color(white: 0.80)], startPoint: .top, endPoint: .bottom))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color(white: 0.62), lineWidth: 1))
+                .frame(width: 30, height: 30)
                 .overlay(
                     Image(systemName: part.isExternal ? "externaldrive.fill" : "internaldrive.fill")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(part.isExternal ? Theme.brandAccent : .secondary)
+                        .font(.system(size: 13))
+                        .foregroundStyle(part.isExternal ? Theme.brandAccent : Color(white: 0.38))
                 )
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text(part.volumeName)
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(Color(white: 0.15))
                         .lineLimit(1)
                     Circle()
-                        .fill(part.isMounted ? (part.isExternal ? (part.isWritable ? Theme.statusReady : Theme.statusReadOnly) : Color.secondary) : Color.secondary.opacity(0.5))
+                        .fill(part.isMounted ? (part.isExternal ? (part.isWritable ? Theme.statusReady : Theme.statusReadOnly) : Color.gray) : Color.gray.opacity(0.5))
                         .frame(width: 6, height: 6)
                 }
                 Text("\(part.fsDisplay) · \(part.sizeHuman)")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color(white: 0.42))
                     .lineLimit(1)
             }
 
             Spacer(minLength: 4)
 
-            Button {
-                vm.openPartition(part)
-            } label: {
-                Text("打开")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        part.isExternal ? Theme.brandAccent : Color.primary.opacity(0.09),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-                    .foregroundStyle(part.isExternal ? Color.white : Color.primary)
-            }
-            .buttonStyle(.plain)
-            .disabled(vm.busyID == part.identifier)
-
             if part.isExternal {
+                Button("打开") {
+                    vm.openPartition(part)
+                }
+                .buttonStyle(GlossyBlueButtonStyle())
+                .disabled(vm.busyID == part.identifier)
+
                 Button {
                     vm.ejectPartition(part)
                 } label: {
                     Image(systemName: "eject.fill")
                         .font(.system(size: 11))
-                        .frame(width: 26, height: 24)
-                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .frame(width: 26, height: 26)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SilverBevelButtonStyle())
+                .disabled(vm.busyID == part.identifier)
+            } else {
+                Button {
+                    vm.openPartition(part)
+                } label: {
+                    Text("打开")
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                }
+                .buttonStyle(SilverBevelButtonStyle())
                 .disabled(vm.busyID == part.identifier)
             }
         }
         .padding(9)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.cardBorder, lineWidth: 1))
+        .shadow(color: .black.opacity(0.08), radius: 1.5, y: 1)
     }
-}
-
-struct VisualEffectBackground: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .windowBackground
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
-    }
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
 @main
