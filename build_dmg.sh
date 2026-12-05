@@ -1,5 +1,5 @@
 #!/bin/bash
-# 一键打包 I disk 为 macOS .app 应用和 .dmg 安装镜像
+# 一键编译原生 SwiftUI 桌面端并打包为 I disk.app 与 I-disk.dmg
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -7,36 +7,78 @@ DIST_DIR="$ROOT_DIR/dist"
 STAGING_DIR="$DIST_DIR/dmg_staging"
 APP_NAME="I disk.app"
 APP_PATH="$DIST_DIR/$APP_NAME"
+CONTENTS_DIR="$APP_PATH/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+ICONSET_DIR="$DIST_DIR/AppIcon.iconset"
 DMG_PATH="$DIST_DIR/I-disk.dmg"
 
-rm -rf "$APP_PATH" "$STAGING_DIR" "$DMG_PATH"
-mkdir -p "$DIST_DIR" "$STAGING_DIR"
+rm -rf "$APP_PATH" "$STAGING_DIR" "$ICONSET_DIR" "$DMG_PATH"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$STAGING_DIR" "$ICONSET_DIR"
 
-# 1. 使用系统自带 osacompile 生成原生 .app 启动器
-TMP_SCPT="$(mktemp /tmp/idisk.XXXXXX)"
-cat << 'EOF' > "$TMP_SCPT"
-on run
-    set appScript to (POSIX path of (path to me)) & "Contents/Resources/udisk.py"
-    tell application "Terminal"
-        activate
-        do script "/usr/bin/python3 " & quoted form of appScript
-    end tell
-end run
+echo "1/4 正在编译原生 SwiftUI 桌面端..."
+mkdir -p /tmp/swift_mod_cache
+swiftc -O -parse-as-library \
+    -module-cache-path /tmp/swift_mod_cache \
+    -framework SwiftUI \
+    -framework AppKit \
+    "$ROOT_DIR/macos_app/IDiskApp.swift" \
+    -o "$MACOS_DIR/I disk"
+
+echo "2/4 正在生成 App 图标..."
+BASE_PNG="$DIST_DIR/AppIcon_1024.png"
+swift -module-cache-path /tmp/swift_mod_cache "$ROOT_DIR/macos_app/make_icon.swift" "$BASE_PNG"
+
+for sz in 16 32 128 256 512; do
+    sips -z "$sz" "$sz" "$BASE_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$BASE_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+rm -rf "$ICONSET_DIR" "$BASE_PNG"
+
+echo "3/4 正在写入 Info.plist..."
+cat << 'EOF' > "$CONTENTS_DIR/Info.plist"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleExecutable</key>
+    <string>I disk</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.ericfillmore.idisk</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>I disk</string>
+    <key>CFBundleDisplayName</key>
+    <string>I disk</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>2</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
 EOF
 
-osacompile -o "$APP_PATH" "$TMP_SCPT"
-rm -f "$TMP_SCPT"
+# Ad-hoc 签名以保证本地双击可直接启动
+codesign --force --deep --sign - "$APP_PATH"
 
-# 2. 将核心脚本嵌入 .app 包内，使其脱离源码目录也能独立运行
-cp "$ROOT_DIR/udisk.py" "$APP_PATH/Contents/Resources/udisk.py"
-chmod +x "$APP_PATH/Contents/Resources/udisk.py"
-
-# 3. 准备 DMG 镜像内容（包含 .app、Applications 快捷方式、README）
+echo "4/4 正在生成 I-disk.dmg 安装镜像..."
 cp -R "$APP_PATH" "$STAGING_DIR/"
 ln -s /Applications "$STAGING_DIR/Applications"
 cp "$ROOT_DIR/README.md" "$STAGING_DIR/README.md"
 
-# 4. 生成压缩的 .dmg 镜像
 hdiutil create \
     -volname "I disk" \
     -srcfolder "$STAGING_DIR" \
