@@ -22,6 +22,7 @@ swiftc -O -parse-as-library \
     -module-cache-path /tmp/swift_mod_cache \
     -framework SwiftUI \
     -framework AppKit \
+    -framework DiskArbitration \
     "$ROOT_DIR/macos_app/IDiskApp.swift" \
     -o "$MACOS_DIR/I disk"
 

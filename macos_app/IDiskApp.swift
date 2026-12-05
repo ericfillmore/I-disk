@@ -1,4 +1,5 @@
 import AppKit
+import DiskArbitration
 import Foundation
 import SwiftUI
 
@@ -388,12 +389,64 @@ enum DiskService {
 
 @MainActor
 final class AppViewModel: ObservableObject {
+    static let shared = AppViewModel()
+
     @Published var partitions: [PartitionItem] = []
     @Published var drivers: DriverReport = DiskService.detectDrivers()
     @Published var isLoading = false
     @Published var busyID: String? = nil
     @Published var showDoctor = false
     @Published var toast: ToastMessage? = nil
+
+    private var daSession: DASession?
+    private var debounceTask: Task<Void, Never>?
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    private init() {
+        startDiskMonitoring()
+        refresh()
+    }
+
+    private func startDiskMonitoring() {
+        if let session = DASessionCreate(kCFAllocatorDefault) {
+            self.daSession = session
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            let callback: @convention(c) (DADisk, UnsafeMutableRawPointer?) -> Void = { _, ctx in
+                guard let ctx else { return }
+                let vm = Unmanaged<AppViewModel>.fromOpaque(ctx).takeUnretainedValue()
+                Task { @MainActor in
+                    vm.scheduleDebouncedRefresh()
+                }
+            }
+            DARegisterDiskAppearedCallback(session, nil, callback, context)
+            DARegisterDiskDisappearedCallback(session, nil, callback, context)
+            DASessionSetDispatchQueue(session, DispatchQueue.main)
+        }
+
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.didMountNotification,
+            NSWorkspace.didUnmountNotification,
+            NSWorkspace.didRenameVolumeNotification
+        ] {
+            let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.scheduleDebouncedRefresh()
+                }
+            }
+            workspaceObservers.append(obs)
+        }
+    }
+
+    func scheduleDebouncedRefresh() {
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            if !Task.isCancelled {
+                self.refresh()
+            }
+        }
+    }
 
     func refresh() {
         isLoading = true
@@ -655,7 +708,7 @@ struct DoctorSheetView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("一键安装 NTFS 写入驱动（在终端运行）：")
                         .font(.system(size: 12.5, weight: .semibold))
-                    let installCmd = "brew install --cask fuse-t && brew tap gromgit/homebrew-fuse && brew install ntfs-3g-mac"
+                    let installCmd = "brew install --cask macfuse && brew tap gromgit/homebrew-fuse && brew trust gromgit/fuse && brew install ntfs-3g-mac"
                     HStack {
                         Text(installCmd)
                             .font(.system(size: 11.5, design: .monospaced))
@@ -698,7 +751,7 @@ struct DriverRow: View {
 }
 
 struct ContentView: View {
-    @StateObject private var vm = AppViewModel()
+    @ObservedObject var vm = AppViewModel.shared
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -835,9 +888,6 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 680, minHeight: 480)
-        .onAppear {
-            vm.refresh()
-        }
         .sheet(isPresented: $vm.showDoctor) {
             DoctorSheetView(drivers: vm.drivers) { cmd in
                 NSPasteboard.general.clearContents()
@@ -859,13 +909,165 @@ struct VisualEffectBackground: NSViewRepresentable {
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
+struct MenuBarContentView: View {
+    @ObservedObject var vm = AppViewModel.shared
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 顶部栏
+            HStack(spacing: 10) {
+                Image(systemName: "externaldrive.fill.badge.checkmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("I disk")
+                    .font(.system(size: 14, weight: .bold))
+                Text("\(vm.partitions.count)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+                Spacer()
+                Button {
+                    vm.refresh()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isLoading)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            Divider().opacity(0.5)
+
+            if vm.partitions.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "externaldrive.badge.plus")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.secondary)
+                    Text("暂未插入外置 U 盘")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(vm.partitions) { part in
+                            HStack(spacing: 10) {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(part.accentColor.opacity(0.16))
+                                    .frame(width: 32, height: 32)
+                                    .overlay(
+                                        Image(systemName: "externaldrive.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(part.accentColor)
+                                    )
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 5) {
+                                        Text(part.volumeName)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .lineLimit(1)
+                                        Circle()
+                                            .fill(part.isMounted ? (part.isWritable ? Color.green : Color.orange) : Color.secondary)
+                                            .frame(width: 6, height: 6)
+                                    }
+                                    Text("\(part.fsDisplay) • \(part.sizeHuman)")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    vm.openPartition(part)
+                                } label: {
+                                    Text("打开")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.busyID == part.identifier)
+
+                                Button {
+                                    vm.ejectPartition(part)
+                                } label: {
+                                    Image(systemName: "eject.fill")
+                                        .font(.system(size: 11))
+                                        .frame(width: 26, height: 24)
+                                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.busyID == part.identifier)
+                            }
+                            .padding(10)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                    }
+                    .padding(12)
+                }
+                .frame(maxHeight: 260)
+            }
+
+            Divider().opacity(0.5)
+
+            // 底部快捷栏
+            HStack {
+                Button("打开主窗口") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "main")
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+
+                Spacer()
+
+                Button("驱动诊断") {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "main")
+                    vm.showDoctor = true
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+
+                Text("•")
+                    .foregroundStyle(.tertiary)
+
+                Button("退出") {
+                    NSApp.terminate(nil)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .frame(width: 340)
+    }
+}
+
 @main
 struct IDiskApp: App {
     var body: some Scene {
-        WindowGroup("I disk") {
+        Window("I disk", id: "main") {
             ContentView()
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 720, height: 520)
+
+        MenuBarExtra("I disk", systemImage: "externaldrive.fill.badge.checkmark") {
+            MenuBarContentView()
+        }
+        .menuBarExtraStyle(.window)
     }
 }

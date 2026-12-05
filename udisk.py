@@ -494,11 +494,11 @@ def print_ntfs_install_guide(drivers: DriverStatus) -> None:
     if not drivers.brew_path:
         print("  1. 请先安装 Homebrew: https://brew.sh")
     if not drivers.has_any_fuse:
-        print(f"  • 安装 FUSE 后端（推荐免内核扩展的 FUSE-T）:")
-        print(f"    {Color.CYAN}brew install --cask fuse-t{Color.RESET}")
+        print(f"  • 安装 FUSE 后端（macFUSE）:")
+        print(f"    {Color.CYAN}brew install --cask macfuse{Color.RESET}")
     if not drivers.ntfs_3g_path:
         print(f"  • 安装 ntfs-3g 驱动:")
-        print(f"    {Color.CYAN}brew tap gromgit/homebrew-fuse && brew install ntfs-3g-mac{Color.RESET}")
+        print(f"    {Color.CYAN}brew tap gromgit/homebrew-fuse && brew trust gromgit/fuse && brew install ntfs-3g-mac{Color.RESET}")
     print()
 
 

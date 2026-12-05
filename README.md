@@ -53,11 +53,12 @@ python3 udisk.py eject disk4s1
 如果需要写入 **Windows NTFS** 格式 U 盘，可通过 [Homebrew](https://brew.sh) 安装开源驱动：
 
 ```bash
-# 1. 安装 FUSE 后端（推荐 FUSE-T，无需关闭 Apple Silicon 系统安全性 / 无需内核扩展）
-brew install --cask fuse-t
+# 1. 安装 macFUSE 后端
+brew install --cask macfuse
 
 # 2. 安装 ntfs-3g 驱动
 brew tap gromgit/homebrew-fuse
+brew trust gromgit/fuse
 brew install ntfs-3g-mac
 ```
 
