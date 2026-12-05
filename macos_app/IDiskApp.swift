@@ -400,7 +400,6 @@ struct ShelfItemView: View {
                                 endPoint: .bottom
                             )
                         )
-                        .matchedGeometryEffect(id: "card_\(part.identifier)", in: namespace)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -574,6 +573,7 @@ struct DriveDetailView: View {
                     }
 
                     EtchedDivider()
+                        .transition(.opacity)
 
                     // 容量进度条
                     if let ratio = part.usedRatio, let space = part.spaceSummary {
@@ -599,13 +599,16 @@ struct DriveDetailView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(Theme.textSecondary)
                         }
+                        .transition(.opacity.combined(with: .offset(y: 8)))
                     } else if part.isMounted {
                         Text("挂载路径：\(part.mountPoint)")
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(Theme.textSecondary)
+                            .transition(.opacity.combined(with: .offset(y: 8)))
                     }
 
                     EtchedDivider()
+                        .transition(.opacity)
 
                     // 操作控制台
                     VStack(alignment: .leading, spacing: 10) {
@@ -697,7 +700,7 @@ struct DriveDetailView: View {
                                 endPoint: .bottom
                             )
                         )
-                        .matchedGeometryEffect(id: "card_\(part.identifier)", in: namespace)
+                        .transition(.opacity.combined(with: .offset(y: 10)))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -934,7 +937,7 @@ struct ContentView: View {
                     HStack(spacing: 12) {
                         if selectedPart != nil {
                             Button {
-                                withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
+                                withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
                                     nav.selectedID = nil
                                 }
                             } label: {
@@ -944,7 +947,7 @@ struct ContentView: View {
                                 }
                             }
                             .buttonStyle(WoodNavButtonStyle())
-                            .transition(.identity)
+                            .transition(.opacity.combined(with: .offset(x: -8)))
                         } else {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1009,7 +1012,7 @@ struct ContentView: View {
                             onOpen: { vm.openPartition(part) },
                             onEject: {
                                 vm.ejectPartition(part)
-                                withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
+                                withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
                                     nav.selectedID = nil
                                 }
                             },
@@ -1032,7 +1035,7 @@ struct ContentView: View {
                                     emptyHint: "架子上暂时没有外置 U 盘或移动硬盘",
                                     namespace: shelfNS
                                 ) { part in
-                                    withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
+                                    withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
                                         nav.selectedID = part.identifier
                                     }
                                 }
@@ -1045,7 +1048,7 @@ struct ContentView: View {
                                         emptyHint: "",
                                         namespace: shelfNS
                                     ) { part in
-                                        withAnimation(.spring(response: 0.48, dampingFraction: 0.86)) {
+                                        withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
                                             nav.selectedID = part.identifier
                                         }
                                     }
