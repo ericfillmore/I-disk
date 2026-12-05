@@ -3,18 +3,22 @@ import DiskArbitration
 import Foundation
 import SwiftUI
 
-// MARK: - iPhone 4 / iOS 6 经典拟物风色调
+// MARK: - 方案 A：胡桃木书房 & 羊皮纸暖色拟物色调
 
 enum Theme {
-    static let brandAccent = Color(red: 0.16, green: 0.44, blue: 0.85)   // 经典 Aqua 蓝
-    static let navTop = Color(red: 0.56, green: 0.65, blue: 0.76)        // 导航栏顶部高光钢蓝
-    static let navMid = Color(red: 0.37, green: 0.48, blue: 0.63)
-    static let navBot = Color(red: 0.23, green: 0.34, blue: 0.49)        // 导航栏底部深钢蓝
-    static let statusReady = Color(red: 0.16, green: 0.64, blue: 0.31)   // 经典拟物绿
-    static let statusReadOnly = Color(red: 0.82, green: 0.47, blue: 0.08) // 经典琥珀橙
-    static let pinstripeBase = Color(red: 0.80, green: 0.83, blue: 0.88) // iOS 6 设置页条纹底
-    static let pinstripeLine = Color(red: 0.75, green: 0.79, blue: 0.85)
-    static let cardBorder = Color(red: 0.64, green: 0.68, blue: 0.74)
+    static let brandAccent = Color(red: 0.78, green: 0.42, blue: 0.14)    // 暖焦糖琥珀
+    static let navTop = Color(red: 0.48, green: 0.30, blue: 0.17)         // 胡桃木顶部高光
+    static let navMid = Color(red: 0.34, green: 0.20, blue: 0.11)
+    static let navBot = Color(red: 0.26, green: 0.15, blue: 0.08)         // 胡桃木底部深棕
+    static let shelfTop = Color(red: 0.54, green: 0.35, blue: 0.20)       // 实木置物板面
+    static let shelfEdge = Color(red: 0.36, green: 0.22, blue: 0.12)      // 实木置物板厚度边
+    static let statusReady = Color(red: 0.20, green: 0.56, blue: 0.28)    // 复古森林绿
+    static let statusReadOnly = Color(red: 0.84, green: 0.48, blue: 0.10) // 暖琥珀橙
+    static let paperBase = Color(red: 0.96, green: 0.93, blue: 0.88)      // 羊皮纸米白底
+    static let paperLine = Color(red: 0.92, green: 0.88, blue: 0.81)
+    static let cardBorder = Color(red: 0.78, green: 0.71, blue: 0.61)
+    static let textPrimary = Color(red: 0.19, green: 0.14, blue: 0.09)
+    static let textSecondary = Color(red: 0.46, green: 0.39, blue: 0.31)
 }
 
 // MARK: - 数据模型
