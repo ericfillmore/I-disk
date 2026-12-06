@@ -448,6 +448,41 @@ enum DiskService {
         }
     }
 
+    static func findOccupyingProcesses(mountPoint: String) -> [String] {
+        guard !mountPoint.isEmpty else { return [] }
+        let res = runProcess("/usr/sbin/lsof", ["-F", "c", "+D", mountPoint])
+        guard res.code == 0 || !res.out.isEmpty,
+              let text = String(data: res.out, encoding: .utf8) else {
+            return []
+        }
+        var names: [String] = []
+        var seen = Set<String>()
+        for line in text.split(separator: "\n") where line.hasPrefix("c") {
+            let name = String(line.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty && name != "lsof" && seen.insert(name).inserted {
+                names.append(name)
+            }
+            if names.count >= 4 { break }
+        }
+        return names
+    }
+
+    static func openTerminalAndRun(_ command: String) {
+        let escaped = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let scriptSource = """
+        tell application "Terminal"
+            activate
+            do script "\(escaped)"
+        end tell
+        """
+        if let script = NSAppleScript(source: scriptSource) {
+            var err: NSDictionary?
+            script.executeAndReturnError(&err)
+        }
+    }
+
     static func ejectDisk(part: PartitionItem) -> (ok: Bool, message: String) {
         guard part.isExternal else {
             return (false, "系统内置磁盘不允许弹出")
@@ -455,6 +490,10 @@ enum DiskService {
         if part.isMounted {
             let unm = runProcess("/usr/sbin/diskutil", ["unmount", part.deviceNode])
             if unm.code != 0 {
+                let blockers = findOccupyingProcesses(mountPoint: part.mountPoint)
+                if !blockers.isEmpty {
+                    return (false, "无法弹出：正被「\(blockers.joined(separator: "、"))」占用，请关闭相关文件后再试")
+                }
                 let auth = runAdminShell("/sbin/umount \(shellQuote(part.mountPoint))")
                 if !auth.success {
                     return (false, "卸载失败：\(auth.error)")
@@ -465,6 +504,10 @@ enum DiskService {
         let ej = runProcess("/usr/sbin/diskutil", ["eject", parentNode])
         if ej.code == 0 {
             return (true, "已安全弹出「\(part.volumeName)」，现在可以拔出 U 盘")
+        }
+        let blockers = findOccupyingProcesses(mountPoint: part.mountPoint)
+        if !blockers.isEmpty {
+            return (false, "弹出失败：正被「\(blockers.joined(separator: "、"))」占用")
         }
         return (false, ej.err.isEmpty ? "弹出磁盘失败" : ej.err)
     }

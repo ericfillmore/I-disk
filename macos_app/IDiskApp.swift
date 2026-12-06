@@ -907,17 +907,29 @@ struct DoctorSheetView: View {
 
             if !drivers.canWriteNTFS {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("一键安装 NTFS 写入驱动（在终端运行）：")
+                    Text(drivers.brewPath != nil ? "已检测到 Homebrew，可一键在终端自动安装：" : "安装 NTFS 写入驱动：")
                         .font(.system(size: 12.5, weight: .semibold))
                     let installCmd = "brew install --cask macfuse && brew tap gromgit/homebrew-fuse && brew trust gromgit/fuse && brew install ntfs-3g-mac"
-                    HStack {
+                    HStack(spacing: 8) {
                         Text(installCmd)
                             .font(.system(size: 11.5, design: .monospaced))
                             .lineLimit(2)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("复制命令") { onCopy(installCmd) }
+                        Button("复制") { onCopy(installCmd) }
+                            .buttonStyle(CreamBevelButtonStyle())
+                            .padding(.horizontal, 4)
+                        if drivers.brewPath != nil {
+                            Button("一键安装") {
+                                DiskService.openTerminalAndRun(installCmd)
+                            }
                             .buttonStyle(CaramelGlossButtonStyle())
+                        } else if let url = URL(string: "https://macfuse.github.io") {
+                            Button("下载 macFUSE") {
+                                NSWorkspace.shared.open(url)
+                            }
+                            .buttonStyle(CaramelGlossButtonStyle())
+                        }
                     }
                     .padding(10)
                     .background(Color.black.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
