@@ -360,7 +360,7 @@ final class HoverState: ObservableObject {
 
 struct ShelfItemView: View {
     let part: PartitionItem
-    let isSelected: Bool
+    let isAnySelected: Bool
     let namespace: Namespace.ID
     let onSelect: () -> Void
 
@@ -369,10 +369,12 @@ struct ShelfItemView: View {
     var body: some View {
         Button(action: onSelect) {
             VStack(spacing: 8) {
-                // 拟物硬件图标（永远作为几何源，选中时隐藏让详情页图标接管）
-                DriveObjectGraphic(part: part, size: 78)
-                    .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace, isSource: true)
-                    .opacity(isSelected ? 0 : 1)
+                // 拟物硬件图标（等比例缩放 + 互斥 isSource，确保展开时飞向详情页而不被吸回）
+                DriveObjectGraphic(part: part, size: 96)
+                    .scaleEffect(78.0 / 96.0)
+                    .frame(width: 78, height: 72)
+                    .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace, isSource: !isAnySelected)
+                    .opacity(isAnySelected ? 0 : 1)
                     .shadow(color: .black.opacity(hover.isHovered ? 0.34 : 0.22), radius: hover.isHovered ? 8 : 4, y: hover.isHovered ? 6 : 3)
                     .offset(y: hover.isHovered ? -5 : 0)
 
@@ -382,8 +384,8 @@ struct ShelfItemView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: true, vertical: false)
-                        .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position, isSource: true)
-                        .opacity(isSelected ? 0 : 1)
+                        .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position, isSource: !isAnySelected)
+                        .opacity(isAnySelected ? 0 : 1)
                         .lineLimit(1)
 
                     Text("\(part.fsDisplay) · \(part.sizeHuman)")
@@ -479,7 +481,7 @@ struct ShelfSectionView: View {
                 } else {
                     LazyVGrid(columns: columns, spacing: 14) {
                         ForEach(parts) { part in
-                            ShelfItemView(part: part, isSelected: selectedID == part.identifier, namespace: namespace) {
+                            ShelfItemView(part: part, isAnySelected: selectedID != nil, namespace: namespace) {
                                 onSelect(part)
                             }
                         }
@@ -546,7 +548,7 @@ struct DriveDetailView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 20) {
                         DriveObjectGraphic(part: part, size: 96)
-                            .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace, isSource: false)
+                            .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace, isSource: true)
                             .shadow(color: .black.opacity(0.24), radius: 8, y: 4)
 
                         VStack(alignment: .leading, spacing: 7) {
@@ -555,7 +557,7 @@ struct DriveDetailView: View {
                                     .font(.system(size: 19, weight: .bold))
                                     .foregroundStyle(Theme.textPrimary)
                                     .fixedSize(horizontal: true, vertical: false)
-                                    .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position, isSource: false)
+                                    .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position, isSource: true)
                                 WarmBadge(text: statusBadge.0, color: statusBadge.1)
                             }
 
