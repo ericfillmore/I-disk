@@ -360,8 +360,8 @@ final class HoverState: ObservableObject {
 
 struct ShelfItemView: View {
     let part: PartitionItem
-    let isAnySelected: Bool
-    let namespace: Namespace.ID
+    let isHiddenForHero: Bool
+    let onPositionUpdate: (CGPoint, CGPoint) -> Void
     let onSelect: () -> Void
 
     @ObservedObject private var hover = HoverState()
@@ -369,12 +369,23 @@ struct ShelfItemView: View {
     var body: some View {
         Button(action: onSelect) {
             VStack(spacing: 8) {
-                // 拟物硬件图标（等比例缩放 + 互斥 isSource，确保展开时飞向详情页而不被吸回）
+                // 拟物硬件图标（记录舞台坐标）
                 DriveObjectGraphic(part: part, size: 96)
                     .scaleEffect(78.0 / 96.0)
                     .frame(width: 78, height: 72)
-                    .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace, isSource: !isAnySelected)
-                    .opacity(isAnySelected ? 0 : 1)
+                    .background(
+                        GeometryReader { geo in
+                            let f = geo.frame(in: .named("stage"))
+                            let c = CGPoint(x: f.midX, y: f.midY)
+                            Color.clear
+                                .onAppear { onPositionUpdate(c, CGPoint(x: c.x, y: c.y + 58)) }
+                                .onChange(of: f) { newF in
+                                    let nc = CGPoint(x: newF.midX, y: newF.midY)
+                                    onPositionUpdate(nc, CGPoint(x: nc.x, y: nc.y + 58))
+                                }
+                        }
+                    )
+                    .opacity(isHiddenForHero ? 0 : 1)
                     .shadow(color: .black.opacity(hover.isHovered ? 0.34 : 0.22), radius: hover.isHovered ? 8 : 4, y: hover.isHovered ? 6 : 3)
                     .offset(y: hover.isHovered ? -5 : 0)
 
@@ -384,8 +395,7 @@ struct ShelfItemView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: true, vertical: false)
-                        .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position, isSource: !isAnySelected)
-                        .opacity(isAnySelected ? 0 : 1)
+                        .opacity(isHiddenForHero ? 0 : 1)
                         .lineLimit(1)
 
                     Text("\(part.fsDisplay) · \(part.sizeHuman)")
@@ -429,9 +439,9 @@ struct ShelfSectionView: View {
     let title: String
     let subtitle: String
     let parts: [PartitionItem]
-    let selectedID: String?
+    let hiddenID: String?
     let emptyHint: String
-    let namespace: Namespace.ID
+    let onPositionUpdate: (String, CGPoint, CGPoint) -> Void
     let onSelect: (PartitionItem) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 175), spacing: 14)]
@@ -481,9 +491,14 @@ struct ShelfSectionView: View {
                 } else {
                     LazyVGrid(columns: columns, spacing: 14) {
                         ForEach(parts) { part in
-                            ShelfItemView(part: part, isAnySelected: selectedID != nil, namespace: namespace) {
-                                onSelect(part)
-                            }
+                            ShelfItemView(
+                                part: part,
+                                isHiddenForHero: hiddenID == part.identifier,
+                                onPositionUpdate: { iconPt, titlePt in
+                                    onPositionUpdate(part.identifier, iconPt, titlePt)
+                                },
+                                onSelect: { onSelect(part) }
+                            )
                         }
                     }
                     .padding(.horizontal, 14)
@@ -504,7 +519,8 @@ struct DriveDetailView: View {
     let part: PartitionItem
     let drivers: DriverReport
     let isBusy: Bool
-    let namespace: Namespace.ID
+    let isExpanded: Bool
+    let onTargetFrames: (CGPoint, CGPoint) -> Void
     let onOpen: () -> Void
     let onEject: () -> Void
     let onRename: () -> Void
@@ -547,18 +563,43 @@ struct DriveDetailView: View {
                 // 主详情卡片（羊皮纸/手账卡片）
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 20) {
-                        DriveObjectGraphic(part: part, size: 96)
-                            .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace, isSource: true)
-                            .shadow(color: .black.opacity(0.24), radius: 8, y: 4)
+                        // 透明占位符（精确测量目标位置，实际图标由 Hero 飞行层展示）
+                        Color.clear
+                            .frame(width: 96, height: 88)
+                            .background(
+                                GeometryReader { geo in
+                                    let f = geo.frame(in: .named("stage"))
+                                    Color.clear
+                                        .onAppear {
+                                            let dy: CGFloat = isExpanded ? 0 : 14
+                                            onTargetFrames(
+                                                CGPoint(x: f.midX, y: f.midY - dy),
+                                                CGPoint(x: f.maxX + 60, y: f.minY + 14 - dy)
+                                            )
+                                        }
+                                }
+                            )
 
                         VStack(alignment: .leading, spacing: 7) {
                             HStack(spacing: 10) {
                                 Text(part.volumeName)
                                     .font(.system(size: 19, weight: .bold))
-                                    .foregroundStyle(Theme.textPrimary)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position, isSource: true)
+                                    .opacity(0)
+                                    .background(
+                                        GeometryReader { tGeo in
+                                            let tf = tGeo.frame(in: .named("stage"))
+                                            Color.clear
+                                                .onAppear {
+                                                    let dy: CGFloat = isExpanded ? 0 : 14
+                                                    onTargetFrames(
+                                                        CGPoint(x: tf.minX - 68, y: tf.midY + 22 - dy),
+                                                        CGPoint(x: tf.midX, y: tf.midY - dy)
+                                                    )
+                                                }
+                                        }
+                                    )
                                 WarmBadge(text: statusBadge.0, color: statusBadge.1)
+                                    .opacity(isExpanded ? 1 : 0)
                             }
 
                             HStack(spacing: 8) {
@@ -902,17 +943,43 @@ struct DriverRow: View {
 // MARK: - 主窗口（两段式平滑展开：胡桃木置物台 <-> 详情操作台）
 
 final class ShelfSelectionState: ObservableObject {
-    @Published var selectedID: String? = nil
+    @Published var activeID: String? = nil
+    @Published var isExpanded: Bool = false
+    var sourceIconCenters: [String: CGPoint] = [:]
+    var sourceTitleCenters: [String: CGPoint] = [:]
+    @Published var targetIconCenter: CGPoint = CGPoint(x: 94, y: 94)
+    @Published var targetTitleCenter: CGPoint = CGPoint(x: 205, y: 74)
 }
 
 struct ContentView: View {
     @ObservedObject var vm = AppViewModel.shared
     @ObservedObject private var nav = ShelfSelectionState()
-    @Namespace private var shelfNS
 
-    private var selectedPart: PartitionItem? {
-        guard let id = nav.selectedID else { return nil }
+    private var activePart: PartitionItem? {
+        guard let id = nav.activeID else { return nil }
         return vm.partitions.first(where: { $0.identifier == id })
+    }
+
+    private func openDetail(for part: PartitionItem) {
+        nav.activeID = part.identifier
+        nav.isExpanded = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
+                nav.isExpanded = true
+            }
+        }
+    }
+
+    private func closeDetail() {
+        let closingID = nav.activeID
+        withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
+            nav.isExpanded = false
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.48) {
+            if !nav.isExpanded && nav.activeID == closingID {
+                nav.activeID = nil
+            }
+        }
     }
 
     var body: some View {
@@ -941,11 +1008,9 @@ struct ContentView: View {
                     }
 
                     HStack(spacing: 12) {
-                        if selectedPart != nil {
+                        if nav.isExpanded, activePart != nil {
                             Button {
-                                withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
-                                    nav.selectedID = nil
-                                }
+                                closeDetail()
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "chevron.left")
@@ -968,11 +1033,11 @@ struct ContentView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(selectedPart?.volumeName ?? "I disk")
+                            Text(nav.isExpanded ? (activePart?.volumeName ?? "I disk") : "I disk")
                                 .font(.system(size: 17, weight: .bold))
                                 .foregroundStyle(Color(red: 1.0, green: 0.97, blue: 0.92))
                                 .shadow(color: .black.opacity(0.7), radius: 0, y: -1)
-                            Text(selectedPart == nil ? "点击置物台上的硬盘查看详情与操作" : "磁盘详情与操作台")
+                            Text(nav.isExpanded ? "磁盘详情与操作台" : "点击置物台上的硬盘查看详情与操作")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(Color(red: 0.96, green: 0.89, blue: 0.78).opacity(0.85))
                                 .shadow(color: .black.opacity(0.5), radius: 0, y: -1)
@@ -1007,7 +1072,7 @@ struct ContentView: View {
                 }
                 .frame(height: 60)
 
-                // 两界面平滑切换区（置物台始终常驻底层，确保 100% 精准捕获原坐标飞跃放大）
+                // 两界面平滑切换区（显式 Hero 坐标飞行层：进入与退出 100% 必定动画并带物理回弹）
                 ZStack {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 24) {
@@ -1015,47 +1080,49 @@ struct ContentView: View {
                                 title: "外置存储置物架",
                                 subtitle: "点击物件展开读写 · 改名 · 格式化",
                                 parts: vm.externalPartitions,
-                                selectedID: nav.selectedID,
+                                hiddenID: nav.activeID,
                                 emptyHint: "架子上暂时没有外置 U 盘或移动硬盘",
-                                namespace: shelfNS
-                            ) { part in
-                                withAnimation(.spring(response: 0.50, dampingFraction: 0.72)) {
-                                    nav.selectedID = part.identifier
-                                }
-                            }
+                                onPositionUpdate: { id, iconPt, titlePt in
+                                    nav.sourceIconCenters[id] = iconPt
+                                    nav.sourceTitleCenters[id] = titlePt
+                                },
+                                onSelect: { part in openDetail(for: part) }
+                            )
 
                             if !vm.internalPartitions.isEmpty {
                                 ShelfSectionView(
                                     title: "系统内置磁盘架",
                                     subtitle: "只读查看与打开 · 已锁定高危操作",
                                     parts: vm.internalPartitions,
-                                    selectedID: nav.selectedID,
+                                    hiddenID: nav.activeID,
                                     emptyHint: "",
-                                    namespace: shelfNS
-                                ) { part in
-                                    withAnimation(.spring(response: 0.50, dampingFraction: 0.72)) {
-                                        nav.selectedID = part.identifier
-                                    }
-                                }
+                                    onPositionUpdate: { id, iconPt, titlePt in
+                                        nav.sourceIconCenters[id] = iconPt
+                                        nav.sourceTitleCenters[id] = titlePt
+                                    },
+                                    onSelect: { part in openDetail(for: part) }
+                                )
                             }
                         }
                         .padding(22)
                     }
-                    .opacity(selectedPart == nil ? 1 : 0)
-                    .allowsHitTesting(selectedPart == nil)
+                    .opacity(nav.isExpanded ? 0 : 1)
+                    .allowsHitTesting(!nav.isExpanded)
 
-                    if let part = selectedPart {
+                    if let part = activePart {
                         DriveDetailView(
                             part: part,
                             drivers: vm.drivers,
                             isBusy: vm.busyID == part.identifier,
-                            namespace: shelfNS,
+                            isExpanded: nav.isExpanded,
+                            onTargetFrames: { iconTarget, titleTarget in
+                                nav.targetIconCenter = iconTarget
+                                nav.targetTitleCenter = titleTarget
+                            },
                             onOpen: { vm.openPartition(part) },
                             onEject: {
                                 vm.ejectPartition(part)
-                                withAnimation(.spring(response: 0.50, dampingFraction: 0.72)) {
-                                    nav.selectedID = nil
-                                }
+                                closeDetail()
                             },
                             onRename: { vm.renameTargetPart = part },
                             onFormat: { vm.formatTargetPart = part },
@@ -1065,10 +1132,32 @@ struct ContentView: View {
                                 vm.showToast("已复制挂载路径：\(part.mountPoint)")
                             }
                         )
-                        .transition(.identity)
+                        .opacity(nav.isExpanded ? 1 : 0)
+                        .offset(y: nav.isExpanded ? 0 : 14)
+                        .allowsHitTesting(nav.isExpanded)
                         .zIndex(2)
+
+                        // 独立 Hero 图标与名字飞行层（全程不透明、不虚化、直接放大飞跃并带物理回弹）
+                        let srcIcon = nav.sourceIconCenters[part.identifier] ?? nav.targetIconCenter
+                        let srcTitle = nav.sourceTitleCenters[part.identifier] ?? nav.targetTitleCenter
+
+                        DriveObjectGraphic(part: part, size: 96)
+                            .scaleEffect(nav.isExpanded ? 1.0 : (78.0 / 96.0))
+                            .shadow(color: .black.opacity(0.26), radius: nav.isExpanded ? 8 : 4, y: nav.isExpanded ? 4 : 3)
+                            .position(nav.isExpanded ? nav.targetIconCenter : srcIcon)
+                            .allowsHitTesting(false)
+                            .zIndex(5)
+
+                        Text(part.volumeName)
+                            .font(.system(size: nav.isExpanded ? 19 : 13, weight: .bold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .fixedSize()
+                            .position(nav.isExpanded ? nav.targetTitleCenter : srcTitle)
+                            .allowsHitTesting(false)
+                            .zIndex(6)
                     }
                 }
+                .coordinateSpace(name: "stage")
             }
 
             // 悬浮提示条
