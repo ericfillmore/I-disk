@@ -360,6 +360,7 @@ final class HoverState: ObservableObject {
 
 struct ShelfItemView: View {
     let part: PartitionItem
+    let isSelected: Bool
     let namespace: Namespace.ID
     let onSelect: () -> Void
 
@@ -368,19 +369,21 @@ struct ShelfItemView: View {
     var body: some View {
         Button(action: onSelect) {
             VStack(spacing: 8) {
-                // 拟物硬件图标（带悬停轻抬起动效）
+                // 拟物硬件图标（永远作为几何源，选中时隐藏让详情页图标接管）
                 DriveObjectGraphic(part: part, size: 78)
-                    .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace)
+                    .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace, isSource: true)
+                    .opacity(isSelected ? 0 : 1)
                     .shadow(color: .black.opacity(hover.isHovered ? 0.34 : 0.22), radius: hover.isHovered ? 8 : 4, y: hover.isHovered ? 6 : 3)
                     .offset(y: hover.isHovered ? -5 : 0)
 
-                // 黄铜/奶油小铭牌（名字与背景同步几何放大，零虚化）
+                // 黄铜/奶油小铭牌
                 VStack(spacing: 2) {
                     Text(part.volumeName)
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Theme.textPrimary)
                         .fixedSize(horizontal: true, vertical: false)
-                        .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position)
+                        .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position, isSource: true)
+                        .opacity(isSelected ? 0 : 1)
                         .lineLimit(1)
 
                     Text("\(part.fsDisplay) · \(part.sizeHuman)")
@@ -424,6 +427,7 @@ struct ShelfSectionView: View {
     let title: String
     let subtitle: String
     let parts: [PartitionItem]
+    let selectedID: String?
     let emptyHint: String
     let namespace: Namespace.ID
     let onSelect: (PartitionItem) -> Void
@@ -475,7 +479,7 @@ struct ShelfSectionView: View {
                 } else {
                     LazyVGrid(columns: columns, spacing: 14) {
                         ForEach(parts) { part in
-                            ShelfItemView(part: part, namespace: namespace) {
+                            ShelfItemView(part: part, isSelected: selectedID == part.identifier, namespace: namespace) {
                                 onSelect(part)
                             }
                         }
@@ -542,7 +546,7 @@ struct DriveDetailView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 20) {
                         DriveObjectGraphic(part: part, size: 96)
-                            .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace)
+                            .matchedGeometryEffect(id: "icon_\(part.identifier)", in: namespace, isSource: false)
                             .shadow(color: .black.opacity(0.24), radius: 8, y: 4)
 
                         VStack(alignment: .leading, spacing: 7) {
@@ -551,7 +555,7 @@ struct DriveDetailView: View {
                                     .font(.system(size: 19, weight: .bold))
                                     .foregroundStyle(Theme.textPrimary)
                                     .fixedSize(horizontal: true, vertical: false)
-                                    .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position)
+                                    .matchedGeometryEffect(id: "title_\(part.identifier)", in: namespace, properties: .position, isSource: false)
                                 WarmBadge(text: statusBadge.0, color: statusBadge.1)
                             }
 
@@ -1001,8 +1005,43 @@ struct ContentView: View {
                 }
                 .frame(height: 60)
 
-                // 两界面平滑切换区
+                // 两界面平滑切换区（置物台始终常驻底层，确保 100% 精准捕获原坐标飞跃放大）
                 ZStack {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 24) {
+                            ShelfSectionView(
+                                title: "外置存储置物架",
+                                subtitle: "点击物件展开读写 · 改名 · 格式化",
+                                parts: vm.externalPartitions,
+                                selectedID: nav.selectedID,
+                                emptyHint: "架子上暂时没有外置 U 盘或移动硬盘",
+                                namespace: shelfNS
+                            ) { part in
+                                withAnimation(.spring(response: 0.50, dampingFraction: 0.72)) {
+                                    nav.selectedID = part.identifier
+                                }
+                            }
+
+                            if !vm.internalPartitions.isEmpty {
+                                ShelfSectionView(
+                                    title: "系统内置磁盘架",
+                                    subtitle: "只读查看与打开 · 已锁定高危操作",
+                                    parts: vm.internalPartitions,
+                                    selectedID: nav.selectedID,
+                                    emptyHint: "",
+                                    namespace: shelfNS
+                                ) { part in
+                                    withAnimation(.spring(response: 0.50, dampingFraction: 0.72)) {
+                                        nav.selectedID = part.identifier
+                                    }
+                                }
+                            }
+                        }
+                        .padding(22)
+                    }
+                    .opacity(selectedPart == nil ? 1 : 0)
+                    .allowsHitTesting(selectedPart == nil)
+
                     if let part = selectedPart {
                         DriveDetailView(
                             part: part,
@@ -1012,7 +1051,7 @@ struct ContentView: View {
                             onOpen: { vm.openPartition(part) },
                             onEject: {
                                 vm.ejectPartition(part)
-                                withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
+                                withAnimation(.spring(response: 0.50, dampingFraction: 0.72)) {
                                     nav.selectedID = nil
                                 }
                             },
@@ -1025,38 +1064,7 @@ struct ContentView: View {
                             }
                         )
                         .transition(.identity)
-                    } else {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 24) {
-                                ShelfSectionView(
-                                    title: "外置存储置物架",
-                                    subtitle: "点击物件展开读写 · 改名 · 格式化",
-                                    parts: vm.externalPartitions,
-                                    emptyHint: "架子上暂时没有外置 U 盘或移动硬盘",
-                                    namespace: shelfNS
-                                ) { part in
-                                    withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
-                                        nav.selectedID = part.identifier
-                                    }
-                                }
-
-                                if !vm.internalPartitions.isEmpty {
-                                    ShelfSectionView(
-                                        title: "系统内置磁盘架",
-                                        subtitle: "只读查看与打开 · 已锁定高危操作",
-                                        parts: vm.internalPartitions,
-                                        emptyHint: "",
-                                        namespace: shelfNS
-                                    ) { part in
-                                        withAnimation(.spring(response: 0.48, dampingFraction: 0.72)) {
-                                            nav.selectedID = part.identifier
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(22)
-                        }
-                        .transition(.identity)
+                        .zIndex(2)
                     }
                 }
             }
