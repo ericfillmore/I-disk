@@ -520,7 +520,8 @@ struct DriveDetailView: View {
     let drivers: DriverReport
     let isBusy: Bool
     let isExpanded: Bool
-    let onTargetFrames: (CGPoint, CGPoint) -> Void
+    let onTargetIcon: (CGPoint) -> Void
+    let onTargetTitle: (CGPoint) -> Void
     let onOpen: () -> Void
     let onEject: () -> Void
     let onRename: () -> Void
@@ -563,7 +564,7 @@ struct DriveDetailView: View {
                 // 主详情卡片（羊皮纸/手账卡片）
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 20) {
-                        // 透明占位符（精确测量目标位置，实际图标由 Hero 飞行层展示）
+                        // 透明占位符（仅测量图标目标位置，不与标题互相覆盖）
                         Color.clear
                             .frame(width: 96, height: 88)
                             .background(
@@ -572,18 +573,21 @@ struct DriveDetailView: View {
                                     Color.clear
                                         .onAppear {
                                             let dy: CGFloat = isExpanded ? 0 : 14
-                                            onTargetFrames(
-                                                CGPoint(x: f.midX, y: f.midY - dy),
-                                                CGPoint(x: f.maxX + 60, y: f.minY + 14 - dy)
-                                            )
+                                            onTargetIcon(CGPoint(x: f.midX, y: f.midY - dy))
+                                        }
+                                        .onChange(of: f) { newF in
+                                            let dy: CGFloat = isExpanded ? 0 : 14
+                                            onTargetIcon(CGPoint(x: newF.midX, y: newF.midY - dy))
                                         }
                                 }
                             )
 
                         VStack(alignment: .leading, spacing: 7) {
-                            HStack(spacing: 10) {
+                            HStack(spacing: 12) {
                                 Text(part.volumeName)
                                     .font(.system(size: 19, weight: .bold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .opacity(0)
                                     .background(
                                         GeometryReader { tGeo in
@@ -591,10 +595,11 @@ struct DriveDetailView: View {
                                             Color.clear
                                                 .onAppear {
                                                     let dy: CGFloat = isExpanded ? 0 : 14
-                                                    onTargetFrames(
-                                                        CGPoint(x: tf.minX - 68, y: tf.midY + 22 - dy),
-                                                        CGPoint(x: tf.midX, y: tf.midY - dy)
-                                                    )
+                                                    onTargetTitle(CGPoint(x: tf.midX, y: tf.midY - dy))
+                                                }
+                                                .onChange(of: tf) { newTF in
+                                                    let dy: CGFloat = isExpanded ? 0 : 14
+                                                    onTargetTitle(CGPoint(x: newTF.midX, y: newTF.midY - dy))
                                                 }
                                         }
                                     )
@@ -1115,10 +1120,8 @@ struct ContentView: View {
                             drivers: vm.drivers,
                             isBusy: vm.busyID == part.identifier,
                             isExpanded: nav.isExpanded,
-                            onTargetFrames: { iconTarget, titleTarget in
-                                nav.targetIconCenter = iconTarget
-                                nav.targetTitleCenter = titleTarget
-                            },
+                            onTargetIcon: { pt in nav.targetIconCenter = pt },
+                            onTargetTitle: { pt in nav.targetTitleCenter = pt },
                             onOpen: { vm.openPartition(part) },
                             onEject: {
                                 vm.ejectPartition(part)
