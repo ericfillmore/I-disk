@@ -14,3 +14,10 @@ venv/
 # 打包产物（建议上传到 GitHub Releases）
 dist/
 
+# 本地其他无关项目（防止误提交）
+Back to 2000.app/
+BackTo2000App/
+reborn2000.html
+reborn2000_mega/
+
+

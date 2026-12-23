@@ -896,7 +896,11 @@ struct DoctorSheetView: View {
 
             VStack(spacing: 8) {
                 DriverRow(name: "Homebrew 包管理器", ready: drivers.brewPath != nil, detail: drivers.brewPath ?? "未安装")
-                DriverRow(name: "macFUSE（NTFS 驱动依赖）", ready: drivers.hasMacFuse, detail: drivers.hasMacFuse ? "已就绪" : "未安装")
+                DriverRow(
+                    name: "macFUSE（NTFS 驱动依赖）",
+                    ready: drivers.isMacFuseLoaded,
+                    detail: drivers.hasMacFuse ? (drivers.isMacFuseLoaded ? "已加载" : "已安装，内核扩展未加载") : "未安装"
+                )
                 DriverRow(name: "FUSE-T（可选用户态后端）", ready: drivers.hasFuseT, detail: drivers.hasFuseT ? "已就绪" : "未安装")
                 DriverRow(name: "ntfs-3g（NTFS 写入）", ready: drivers.ntfs3gPath != nil, detail: drivers.ntfs3gPath ?? "未安装")
                 DriverRow(name: "fuse-ext2 / ext4fuse（Linux ext）", ready: drivers.fuseExt2Path != nil || drivers.ext4fusePath != nil, detail: drivers.fuseExt2Path ?? drivers.ext4fusePath ?? "未安装")
@@ -938,6 +942,91 @@ struct DoctorSheetView: View {
         }
         .padding(22)
         .frame(width: 520)
+    }
+}
+
+struct NTFSTroubleSheetView: View {
+    let info: NTFSTroubleInfo
+    let drivers: DriverReport
+    let onOpenReadOnly: () -> Void
+    let onRunInTerminal: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.orange.opacity(0.14))
+                    .frame(width: 40, height: 40)
+                    .overlay(Image(systemName: "wrench.and.screwdriver.fill").foregroundStyle(.orange))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("NTFS 无法直接写入：「\(info.part.volumeName)」")
+                        .font(.system(size: 16, weight: .bold))
+                    Text(info.part.deviceNode)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                if drivers.hasMacFuse && !drivers.isMacFuseLoaded {
+                    Label("原因：macFUSE 内核扩展尚未加载", systemImage: "cpu")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.orange)
+                    Text("Apple Silicon Mac 默认禁止加载第三方内核扩展。如需写入 NTFS，需重启长按电源键进入恢复模式，在「启动安全性实用工具」中允许内核扩展，并在系统设置里批准 macFUSE 后重启。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                if info.isPermissionDenied {
+                    Label("隐私权限检查（Operation not permitted）", systemImage: "lock.shield.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("请前往「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，开启 I disk 的开关后再试。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                if info.isUnsafeState && drivers.isMacFuseLoaded {
+                    Label("Windows 未安全关机 / 休眠锁定标记", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("如盘内存在 Windows 休眠标记，可在终端使用 `ntfsfix -d` 清除后重新挂载。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            HStack(spacing: 8) {
+                Button("先只读打开") {
+                    onOpenReadOnly()
+                    dismiss()
+                }
+                .buttonStyle(CreamBevelButtonStyle())
+                .padding(.horizontal, 4)
+
+                if info.isPermissionDenied,
+                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                    Button("打开权限设置") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(CreamBevelButtonStyle())
+                    .padding(.horizontal, 4)
+                }
+
+                Spacer()
+
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+
+                Button("终端修复挂载") {
+                    onRunInTerminal()
+                    dismiss()
+                }
+                .buttonStyle(CaramelGlossButtonStyle())
+            }
+        }
+        .padding(22)
+        .frame(width: 540)
     }
 }
 
@@ -1200,6 +1289,26 @@ struct ContentView: View {
                 NSPasteboard.general.setString(cmd, forType: .string)
                 vm.showToast("已复制安装命令到剪贴板")
             }
+        }
+        .sheet(item: $vm.ntfsTrouble) { info in
+            NTFSTroubleSheetView(
+                info: info,
+                drivers: vm.drivers,
+                onOpenReadOnly: {
+                    vm.openPartitionReadOnly(info.part)
+                },
+                onRunInTerminal: {
+                    let cmd = DiskService.buildNTFSRepairAndMountCommand(part: info.part, drivers: vm.drivers)
+                    let res = DiskService.openTerminalAndRun(cmd)
+                    if res.ok {
+                        vm.showToast("已在终端启动修复并挂载，完成后将自动打开 Finder")
+                    } else {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(cmd, forType: .string)
+                        vm.showToast("无法自动打开终端，已将命令复制到剪贴板：\(res.error)", isError: true)
+                    }
+                }
+            )
         }
         .sheet(item: $vm.formatTargetPart) { part in
             FormatSheetView(part: part) { fmt, newName in

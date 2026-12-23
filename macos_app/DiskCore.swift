@@ -108,7 +108,9 @@ struct PartitionItem: Identifiable, Hashable {
 struct DriverReport {
     let hasFuseT: Bool
     let hasMacFuse: Bool
+    let isMacFuseLoaded: Bool
     let ntfs3gPath: String?
+    let ntfsfixPath: String?
     let fuseExt2Path: String?
     let ext4fusePath: String?
     let brewPath: String?
@@ -117,6 +119,17 @@ struct DriverReport {
     var canWriteNTFS: Bool { hasAnyFuse && ntfs3gPath != nil }
     var canWriteExt: Bool { hasAnyFuse && fuseExt2Path != nil }
     var canReadExt: Bool { hasAnyFuse && (fuseExt2Path != nil || ext4fusePath != nil) }
+}
+
+struct NTFSTroubleInfo: Identifiable {
+    let id = UUID()
+    let part: PartitionItem
+    let rawError: String
+    var isPermissionDenied: Bool { rawError.localizedCaseInsensitiveContains("Operation not permitted") }
+    var isUnsafeState: Bool {
+        rawError.localizedCaseInsensitiveContains("unsafe state")
+            || rawError.localizedCaseInsensitiveContains("hibernated")
+    }
 }
 
 struct ToastMessage: Equatable {
@@ -162,11 +175,22 @@ enum DiskService {
         ].contains { fm.fileExists(atPath: $0) }
 
         let hasMacFuse = fm.fileExists(atPath: "/Library/Filesystems/macfuse.fs")
+        let isMacFuseLoaded: Bool = {
+            guard hasMacFuse else { return false }
+            let kextRes = runProcess("/usr/sbin/kextstat", ["-b", "io.macfuse.filesystems.macfuse"])
+            if let out = String(data: kextRes.out, encoding: .utf8),
+               out.localizedCaseInsensitiveContains("macfuse") {
+                return true
+            }
+            return fm.fileExists(atPath: "/dev/macfuse0")
+        }()
 
         return DriverReport(
             hasFuseT: hasFuseT,
             hasMacFuse: hasMacFuse,
+            isMacFuseLoaded: isMacFuseLoaded,
             ntfs3gPath: findExecutable("ntfs-3g"),
+            ntfsfixPath: findExecutable("ntfsfix"),
             fuseExt2Path: findExecutable("fuse-ext2"),
             ext4fusePath: findExecutable("ext4fuse"),
             brewPath: findExecutable("brew")
@@ -467,7 +491,23 @@ enum DiskService {
         return names
     }
 
-    static func openTerminalAndRun(_ command: String) {
+    static func openReadOnly(part: PartitionItem) -> (ok: Bool, message: String) {
+        if part.isMounted {
+            openInFinder(part.mountPoint)
+            return (true, "已在 Finder 中以只读模式打开「\(part.volumeName)」")
+        }
+        let res = runProcess("/usr/sbin/diskutil", ["mount", "readOnly", part.deviceNode])
+        if res.code == 0,
+           let refreshed = try? listAllPartitions().first(where: { $0.identifier == part.identifier }),
+           !refreshed.mountPoint.isEmpty {
+            openInFinder(refreshed.mountPoint)
+            return (true, "已以只读模式挂载并打开「\(refreshed.volumeName)」")
+        }
+        return (false, res.err.isEmpty ? "只读挂载失败" : res.err)
+    }
+
+    @discardableResult
+    static func openTerminalAndRun(_ command: String) -> (ok: Bool, error: String) {
         let escaped = command
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -477,10 +517,33 @@ enum DiskService {
             do script "\(escaped)"
         end tell
         """
-        if let script = NSAppleScript(source: scriptSource) {
-            var err: NSDictionary?
-            script.executeAndReturnError(&err)
+        guard let script = NSAppleScript(source: scriptSource) else {
+            return (false, "无法创建 Terminal 脚本")
         }
+        var err: NSDictionary?
+        script.executeAndReturnError(&err)
+        if let err {
+            let msg = (err[NSAppleScript.errorMessage] as? String) ?? "无法唤起终端（请在系统设置→隐私与安全性→自动化中允许 I disk 控制终端）"
+            return (false, msg)
+        }
+        return (true, "")
+    }
+
+    static func buildNTFSRepairAndMountCommand(part: PartitionItem, drivers: DriverReport) -> String {
+        let ntfs3g = drivers.ntfs3gPath ?? "/opt/homebrew/bin/ntfs-3g"
+        let mp = chooseMountPoint(volumeName: part.volumeName, identifier: part.identifier)
+        let label = sanitizeName(part.volumeName, fallback: "NTFS_Disk")
+        var steps: [String] = []
+        if part.isMounted {
+            steps.append("diskutil unmount \(shellQuote(part.deviceNode)) || sudo umount \(shellQuote(part.mountPoint))")
+        }
+        if let ntfsfix = drivers.ntfsfixPath {
+            steps.append("sudo \(shellQuote(ntfsfix)) -d \(shellQuote(part.deviceNode))")
+        }
+        steps.append("sudo mkdir -p \(shellQuote(mp))")
+        steps.append("sudo \(shellQuote(ntfs3g)) \(shellQuote(part.deviceNode)) \(shellQuote(mp)) -o local,allow_other,auto_xattr,volname=\(shellQuote(label))")
+        steps.append("open \(shellQuote(mp))")
+        return steps.joined(separator: " && ")
     }
 
     static func ejectDisk(part: PartitionItem) -> (ok: Bool, message: String) {
@@ -561,6 +624,7 @@ final class AppViewModel: ObservableObject {
     @Published var isLoading = false
     @Published var busyID: String? = nil
     @Published var showDoctor = false
+    @Published var ntfsTrouble: NTFSTroubleInfo? = nil
     @Published var formatTargetPart: PartitionItem? = nil
     @Published var renameTargetPart: PartitionItem? = nil
     @Published var toast: ToastMessage? = nil
@@ -644,6 +708,18 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    func openPartitionReadOnly(_ part: PartitionItem) {
+        busyID = part.identifier
+        Task.detached(priority: .userInitiated) {
+            let result = DiskService.openReadOnly(part: part)
+            await MainActor.run {
+                self.busyID = nil
+                self.showToast(result.message, isError: !result.ok)
+                self.refresh()
+            }
+        }
+    }
+
     func openPartition(_ part: PartitionItem) {
         busyID = part.identifier
         let currentDrivers = drivers
@@ -653,6 +729,12 @@ final class AppViewModel: ObservableObject {
                 self.busyID = nil
                 if result.needsDriverGuide {
                     self.showDoctor = true
+                } else if !result.ok && part.fsCategory == .ntfs && (
+                    result.message.localizedCaseInsensitiveContains("Operation not permitted")
+                        || result.message.localizedCaseInsensitiveContains("unsafe state")
+                        || result.message.localizedCaseInsensitiveContains("hibernated")
+                ) {
+                    self.ntfsTrouble = NTFSTroubleInfo(part: part, rawError: result.message)
                 }
                 self.showToast(result.message, isError: !result.ok)
                 self.refresh()
