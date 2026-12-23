@@ -107,16 +107,30 @@ struct PartitionItem: Identifiable, Hashable {
 
 struct DriverReport {
     let hasFuseT: Bool
+    let fuseTLibPath: String?
     let hasMacFuse: Bool
     let isMacFuseLoaded: Bool
     let ntfs3gPath: String?
+    let ntfs3gFuseTPath: String?
     let ntfsfixPath: String?
     let fuseExt2Path: String?
     let ext4fusePath: String?
     let brewPath: String?
 
-    var hasAnyFuse: Bool { hasFuseT || hasMacFuse }
-    var canWriteNTFS: Bool { hasAnyFuse && ntfs3gPath != nil }
+    var hasAnyFuse: Bool { hasFuseT || isMacFuseLoaded || hasMacFuse }
+    var usingFuseTForNTFS: Bool { hasFuseT && ntfs3gFuseTPath != nil && !isMacFuseLoaded }
+    var effectiveNTFS3GPath: String? {
+        if hasFuseT && !isMacFuseLoaded, let ft = ntfs3gFuseTPath {
+            return ft
+        }
+        if isMacFuseLoaded, let mf = ntfs3gPath {
+            return mf
+        }
+        return ntfs3gFuseTPath ?? ntfs3gPath
+    }
+    var canWriteNTFS: Bool {
+        (hasFuseT && ntfs3gFuseTPath != nil) || (isMacFuseLoaded && ntfs3gPath != nil) || (hasAnyFuse && effectiveNTFS3GPath != nil)
+    }
     var canWriteExt: Bool { hasAnyFuse && fuseExt2Path != nil }
     var canReadExt: Bool { hasAnyFuse && (fuseExt2Path != nil || ext4fusePath != nil) }
 }
@@ -166,14 +180,58 @@ enum DiskService {
         return nil
     }
 
+    static func ensureFuseTNTFS3G(sourcePath: String?, fuseTLibPath: String?) -> String? {
+        let fm = FileManager.default
+        // 1. 优先使用 App 内置的 FUSE-T 版 ntfs-3g
+        if let resDir = Bundle.main.resourcePath {
+            let bundled = (resDir as NSString).appendingPathComponent("ntfs-3g-fuset")
+            if fm.isExecutableFile(atPath: bundled) {
+                return bundled
+            }
+        }
+        // 2. 检查用户缓存目录
+        let cacheDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/I-disk")
+        let cachedBin = (cacheDir as NSString).appendingPathComponent("ntfs-3g-fuset")
+        if fm.isExecutableFile(atPath: cachedBin) {
+            return cachedBin
+        }
+        // 3. 动态从已安装的 ntfs-3g 生成 FUSE-T 链接版（免内核扩展、免降级安全性）
+        guard let src = sourcePath, let fuseTLib = fuseTLibPath else { return nil }
+        do {
+            try fm.createDirectory(atPath: cacheDir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: cachedBin) {
+                try fm.removeItem(atPath: cachedBin)
+            }
+            try fm.copyItem(atPath: src, toPath: cachedBin)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cachedBin)
+        } catch {
+            return nil
+        }
+
+        let relink = runProcess("/usr/bin/install_name_tool", [
+            "-change", "/usr/local/lib/libfuse.2.dylib", fuseTLib, cachedBin
+        ])
+        if relink.code != 0 {
+            try? fm.removeItem(atPath: cachedBin)
+            return nil
+        }
+        let sign = runProcess("/usr/bin/codesign", ["--force", "--sign", "-", cachedBin])
+        if sign.code != 0 {
+            try? fm.removeItem(atPath: cachedBin)
+            return nil
+        }
+        return cachedBin
+    }
+
     static func detectDrivers() -> DriverReport {
         let fm = FileManager.default
-        let hasFuseT = [
-            "/Library/Application Support/fuse-t",
+        let fuseTLibPath = [
             "/usr/local/lib/libfuse-t.dylib",
+            "/Library/Application Support/fuse-t/lib/libfuse-t.dylib",
             "/opt/homebrew/lib/libfuse-t.dylib"
-        ].contains { fm.fileExists(atPath: $0) }
+        ].first { fm.fileExists(atPath: $0) }
 
+        let hasFuseT = fuseTLibPath != nil || fm.fileExists(atPath: "/Library/Application Support/fuse-t")
         let hasMacFuse = fm.fileExists(atPath: "/Library/Filesystems/macfuse.fs")
         let isMacFuseLoaded: Bool = {
             guard hasMacFuse else { return false }
@@ -185,11 +243,16 @@ enum DiskService {
             return fm.fileExists(atPath: "/dev/macfuse0")
         }()
 
+        let ntfs3gPath = findExecutable("ntfs-3g")
+        let ntfs3gFuseTPath = hasFuseT ? ensureFuseTNTFS3G(sourcePath: ntfs3gPath, fuseTLibPath: fuseTLibPath) : nil
+
         return DriverReport(
             hasFuseT: hasFuseT,
+            fuseTLibPath: fuseTLibPath,
             hasMacFuse: hasMacFuse,
             isMacFuseLoaded: isMacFuseLoaded,
-            ntfs3gPath: findExecutable("ntfs-3g"),
+            ntfs3gPath: ntfs3gPath,
+            ntfs3gFuseTPath: ntfs3gFuseTPath,
             ntfsfixPath: findExecutable("ntfsfix"),
             fuseExt2Path: findExecutable("fuse-ext2"),
             ext4fusePath: findExecutable("ext4fuse"),
@@ -414,21 +477,25 @@ enum DiskService {
                 openInFinder(part.mountPoint)
                 return (true, "已在 Finder 中打开可读写 NTFS「\(part.volumeName)」", false)
             }
-            guard drivers.canWriteNTFS, let ntfs3g = drivers.ntfs3gPath else {
-                return (false, "缺少 NTFS 写入驱动（macFUSE + ntfs-3g）", true)
+            guard drivers.canWriteNTFS, let ntfs3g = drivers.effectiveNTFS3GPath else {
+                return (false, "缺少 NTFS 写入驱动（FUSE-T / macFUSE + ntfs-3g）", true)
             }
             let mp = chooseMountPoint(volumeName: part.volumeName, identifier: part.identifier)
             let label = sanitizeName(part.volumeName, fallback: "NTFS_Disk")
+            let opts = drivers.usingFuseTForNTFS
+                ? "local,allow_other,auto_xattr,big_writes,volname=\(label)"
+                : "local,allow_other,auto_xattr,volname=\(label)"
             var cmds: [String] = []
             if part.isMounted {
-                cmds.append("/usr/sbin/diskutil unmount \(shellQuote(part.deviceNode)) || /sbin/umount \(shellQuote(part.mountPoint))")
+                cmds.append("(/usr/sbin/diskutil unmount \(shellQuote(part.deviceNode)) || /sbin/umount \(shellQuote(part.mountPoint)) || true)")
             }
             cmds.append("mkdir -p \(shellQuote(mp))")
-            cmds.append("\(shellQuote(ntfs3g)) \(shellQuote(part.deviceNode)) \(shellQuote(mp)) -o local,allow_other,auto_xattr,volname=\(shellQuote(label))")
+            cmds.append("\(shellQuote(ntfs3g)) \(shellQuote(part.deviceNode)) \(shellQuote(mp)) -o \(shellQuote(opts))")
             let authRes = runAdminShell(cmds.joined(separator: " && "))
             if authRes.success {
                 openInFinder(mp)
-                return (true, "已以可读写模式挂载并打开「\(part.volumeName)」", false)
+                let engineTag = drivers.usingFuseTForNTFS ? "FUSE-T 免内核扩展" : "macFUSE"
+                return (true, "已通过 \(engineTag) 以可读写模式打开「\(part.volumeName)」", false)
             }
             _ = runAdminShell("rmdir \(shellQuote(mp)) 2>/dev/null || true")
             return (false, authRes.error, false)
@@ -530,18 +597,21 @@ enum DiskService {
     }
 
     static func buildNTFSRepairAndMountCommand(part: PartitionItem, drivers: DriverReport) -> String {
-        let ntfs3g = drivers.ntfs3gPath ?? "/opt/homebrew/bin/ntfs-3g"
+        let ntfs3g = drivers.effectiveNTFS3GPath ?? "/opt/homebrew/bin/ntfs-3g"
         let mp = chooseMountPoint(volumeName: part.volumeName, identifier: part.identifier)
         let label = sanitizeName(part.volumeName, fallback: "NTFS_Disk")
+        let opts = drivers.usingFuseTForNTFS
+            ? "local,allow_other,auto_xattr,big_writes,volname=\(label)"
+            : "local,allow_other,auto_xattr,volname=\(label)"
         var steps: [String] = []
         if part.isMounted {
-            steps.append("diskutil unmount \(shellQuote(part.deviceNode)) || sudo umount \(shellQuote(part.mountPoint))")
+            steps.append("(diskutil unmount \(shellQuote(part.deviceNode)) || sudo umount \(shellQuote(part.mountPoint)) || true)")
         }
         if let ntfsfix = drivers.ntfsfixPath {
             steps.append("sudo \(shellQuote(ntfsfix)) -d \(shellQuote(part.deviceNode))")
         }
         steps.append("sudo mkdir -p \(shellQuote(mp))")
-        steps.append("sudo \(shellQuote(ntfs3g)) \(shellQuote(part.deviceNode)) \(shellQuote(mp)) -o local,allow_other,auto_xattr,volname=\(shellQuote(label))")
+        steps.append("sudo \(shellQuote(ntfs3g)) \(shellQuote(part.deviceNode)) \(shellQuote(mp)) -o \(shellQuote(opts))")
         steps.append("open \(shellQuote(mp))")
         return steps.joined(separator: " && ")
     }

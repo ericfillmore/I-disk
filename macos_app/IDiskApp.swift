@@ -897,12 +897,20 @@ struct DoctorSheetView: View {
             VStack(spacing: 8) {
                 DriverRow(name: "Homebrew 包管理器", ready: drivers.brewPath != nil, detail: drivers.brewPath ?? "未安装")
                 DriverRow(
-                    name: "macFUSE（NTFS 驱动依赖）",
-                    ready: drivers.isMacFuseLoaded,
-                    detail: drivers.hasMacFuse ? (drivers.isMacFuseLoaded ? "已加载" : "已安装，内核扩展未加载") : "未安装"
+                    name: "FUSE-T（免内核扩展，推荐）",
+                    ready: drivers.hasFuseT,
+                    detail: drivers.hasFuseT ? (drivers.usingFuseTForNTFS ? "已就绪（当前启用）" : "已就绪") : "未安装"
                 )
-                DriverRow(name: "FUSE-T（可选用户态后端）", ready: drivers.hasFuseT, detail: drivers.hasFuseT ? "已就绪" : "未安装")
-                DriverRow(name: "ntfs-3g（NTFS 写入）", ready: drivers.ntfs3gPath != nil, detail: drivers.ntfs3gPath ?? "未安装")
+                DriverRow(
+                    name: "macFUSE（内核扩展备选）",
+                    ready: drivers.isMacFuseLoaded,
+                    detail: drivers.hasMacFuse ? (drivers.isMacFuseLoaded ? "已加载" : (drivers.usingFuseTForNTFS ? "未加载（已改用 FUSE-T）" : "已安装，内核扩展未加载")) : "未安装"
+                )
+                DriverRow(
+                    name: "ntfs-3g（NTFS 写入）",
+                    ready: drivers.effectiveNTFS3GPath != nil,
+                    detail: drivers.usingFuseTForNTFS ? "FUSE-T 适配版已就绪" : (drivers.ntfs3gPath ?? "未安装")
+                )
                 DriverRow(name: "fuse-ext2 / ext4fuse（Linux ext）", ready: drivers.fuseExt2Path != nil || drivers.ext4fusePath != nil, detail: drivers.fuseExt2Path ?? drivers.ext4fusePath ?? "未安装")
             }
             .padding(14)
@@ -969,25 +977,25 @@ struct NTFSTroubleSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                if drivers.hasMacFuse && !drivers.isMacFuseLoaded {
+                if drivers.hasMacFuse && !drivers.isMacFuseLoaded && !drivers.usingFuseTForNTFS {
                     Label("原因：macFUSE 内核扩展尚未加载", systemImage: "cpu")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.orange)
-                    Text("Apple Silicon Mac 默认禁止加载第三方内核扩展。如需写入 NTFS，需重启长按电源键进入恢复模式，在「启动安全性实用工具」中允许内核扩展，并在系统设置里批准 macFUSE 后重启。")
+                    Text("Apple Silicon Mac 默认禁止加载第三方内核扩展。建议安装免内核扩展的 FUSE-T，或在恢复模式中允许 macFUSE 内核扩展。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
                 if info.isPermissionDenied {
                     Label("隐私权限检查（Operation not permitted）", systemImage: "lock.shield.fill")
                         .font(.system(size: 13, weight: .semibold))
-                    Text("请前往「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，开启 I disk 的开关后再试。")
+                    Text("macOS 默认禁止桌面软件直接读写 /dev/disk 裸设备。请前往「系统设置 → 隐私与安全性 → 完全磁盘访问权限」开启 I disk，或点击右侧「终端修复挂载」（使用 FUSE-T 免内核扩展直接挂载）。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
-                if info.isUnsafeState && drivers.isMacFuseLoaded {
+                if info.isUnsafeState {
                     Label("Windows 未安全关机 / 休眠锁定标记", systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 13, weight: .semibold))
-                    Text("如盘内存在 Windows 休眠标记，可在终端使用 `ntfsfix -d` 清除后重新挂载。")
+                    Text("若磁盘曾开启 Windows 快速启动或未安全弹出，点击「终端修复挂载」会自动运行 ntfsfix -d 清除锁定标记并挂载。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }

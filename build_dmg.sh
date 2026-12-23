@@ -73,6 +73,23 @@ cat << 'EOF' > "$CONTENTS_DIR/Info.plist"
 </plist>
 EOF
 
+# 若本机存在 ntfs-3g 与 FUSE-T，自动打包免内核扩展的 ntfs-3g-fuset 到 App Resources
+NTFS3G_SRC="$(command -v ntfs-3g || ([ -x /opt/homebrew/bin/ntfs-3g ] && echo /opt/homebrew/bin/ntfs-3g) || true)"
+FUSET_LIB=""
+for cand in "/usr/local/lib/libfuse-t.dylib" "/Library/Application Support/fuse-t/lib/libfuse-t.dylib" "/opt/homebrew/lib/libfuse-t.dylib"; do
+    if [ -f "$cand" ]; then
+        FUSET_LIB="$cand"
+        break
+    fi
+done
+if [ -n "$NTFS3G_SRC" ] && [ -n "$FUSET_LIB" ]; then
+    echo "   已检测到 FUSE-T，正在嵌入免内核扩展版 ntfs-3g-fuset..."
+    cp "$NTFS3G_SRC" "$RESOURCES_DIR/ntfs-3g-fuset"
+    chmod 755 "$RESOURCES_DIR/ntfs-3g-fuset"
+    install_name_tool -change /usr/local/lib/libfuse.2.dylib "$FUSET_LIB" "$RESOURCES_DIR/ntfs-3g-fuset"
+    codesign --force --sign - "$RESOURCES_DIR/ntfs-3g-fuset"
+fi
+
 # Ad-hoc 签名以保证本地双击可直接启动
 codesign --force --deep --sign - "$APP_PATH"
 
